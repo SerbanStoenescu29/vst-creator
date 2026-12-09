@@ -261,7 +261,8 @@ def fetch_sample(state: VSTInfo) -> dict:
 
 SEARCH_QUERIES_PROMPT = """You help write a JUCE 8 VST3 plugin. From the plugin description{error_hint} below, list up to 6 short
 search queries (JUCE class names, methods or concepts) whose API documentation is needed to write the code
-correctly. Answer only with a JSON array of strings.
+correctly. Answer only with a JSON array of strings. Prioritize specific JUCE class and method names over generic audio processing concepts.
+Avoid redundant queries and cover different aspects of the plugin implementation.
 
 Description:
 {description}
