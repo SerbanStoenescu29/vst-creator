@@ -126,6 +126,14 @@ Rules:
 - you are an agent with tools: use search_juce_docs whenever you are unsure about a JUCE class, method or signature,
   use validate_code on your files, fix any problems it reports, and finish by calling submit_plugin with the
   complete content of all four files. Do not print the files as text.
+- Pay special attention to the initialization and rendering
+  order of UI components.
+- Initialize all UI components and their dependencies before
+  triggering layout or rendering operations.
+- Ensure that paint() and resized() never access uninitialized
+  UI components, pointers or parameter attachments.
+- Take into account that setSize() may trigger resized()
+  before the constructor has finished executing.
 """
 
 
