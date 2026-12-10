@@ -89,25 +89,47 @@ def _load():
     return _index
 
 
-def search(queries: list[str], per_query: int = 4, max_chars: int = 14000) -> tuple[str, list[dict]]:
+RERANK_POOL = 8  # candidates per query before reranking
+RERANK_SNIPPET = 700  # characters of each candidate shown to the reranker
+
+
+def _order(queries: list[str], chunks: list[str], rerank) -> list[int]:
+    """Indices of the chunks in the order to use them. Without a reranker, or if it fails, keep the input order."""
+    if rerank is None or len(chunks) < 2:
+        return list(range(len(chunks)))
+    try:
+        order = rerank(queries, [c[:RERANK_SNIPPET] for c in chunks])
+    except Exception:  # a failed rerank must not lose the docs: use the cosine order
+        return list(range(len(chunks)))
+    seen = []
+    for i in order:
+        if isinstance(i, int) and 0 <= i < len(chunks) and i not in seen:
+            seen.append(i)
+    return seen + [i for i in range(len(chunks)) if i not in seen]
+
+
+def search(queries: list[str], per_query: int = 4, max_chars: int = 14000, rerank=None) -> tuple[str, list[dict]]:
     """The best chunks for each query, de-duplicated: (one text block, [{"file", "score"}]).
 
-    Empty results if there is no index. The score is the cosine similarity of the best query (0 to 1).
+    Retrieval takes a pool of the closest chunks per query (cosine similarity), then `rerank(queries, snippets)`
+    orders the pool by usefulness and the best ones fill the context. Empty results if there is no index.
+    The score is the cosine similarity of the best query (0 to 1).
     """
     index = _load()
     if index is None or not queries:
         return "", []
     chunks, vectors = index
     scores = vectors @ _embed(queries).T  # (chunks, queries)
-    picked, seen = [], set()
-    for rank in range(per_query):
+    pool, seen = [], set()
+    for rank in range(max(per_query, RERANK_POOL)):
         for q in range(len(queries)):
             i = int(np.argsort(-scores[:, q])[rank])
             if i not in seen:
                 seen.add(i)
-                picked.append(i)
+                pool.append(i)
+    pool = [pool[k] for k in _order(queries, [chunks[i] for i in pool], rerank)]
     out, sources, size = [], {}, 0
-    for i in picked:
+    for i in pool[: per_query * len(queries)]:
         if size + len(chunks[i]) > max_chars:
             break
         out.append(chunks[i])
@@ -118,5 +140,5 @@ def search(queries: list[str], per_query: int = 4, max_chars: int = 14000) -> tu
     return "\n\n---\n\n".join(out), found
 
 
-def retrieve(queries: list[str], per_query: int = 4, max_chars: int = 14000) -> str:
-    return search(queries, per_query, max_chars)[0]
+def retrieve(queries: list[str], per_query: int = 4, max_chars: int = 14000, rerank=None) -> str:
+    return search(queries, per_query, max_chars, rerank)[0]

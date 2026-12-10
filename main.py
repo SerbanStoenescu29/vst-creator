@@ -269,6 +269,33 @@ Description:
 {error}"""
 
 
+RERANK_PROMPT = """You rank JUCE documentation snippets for writing a plugin.
+
+Plugin description:
+{description}
+
+Search queries:
+{queries}
+
+Snippets:
+{snippets}
+
+Answer only with a JSON array of the snippet numbers that help most with writing this plugin, most useful first.
+Judge relevance against the plugin description, not only against the queries: prefer snippets for the classes,
+parameters and features the plugin needs, and leave out snippets that are off-topic for it.
+Use at most 12 numbers."""
+
+
+def rerank_docs(description: str, queries: list[str], snippets: list[str]) -> list[int]:
+    """Order the retrieved JUCE doc snippets by usefulness for the plugin and the queries (an LLM reranker)."""
+    shown = "\n\n".join(f"[{i}] {snip}" for i, snip in enumerate(snippets))
+    prompt = RERANK_PROMPT.format(
+        description=description, queries="\n".join(f"- {q}" for q in queries), snippets=shown
+    )
+    text = call_openai([{"role": "user", "content": prompt}], temperature=0)
+    return [int(i) for i in json.JSONDecoder().raw_decode(text[text.index("["):])[0]]
+
+
 def retrieve_docs(state: VSTInfo) -> dict:
     """Look up the JUCE documentation relevant to the plugin (and to the last build error) for write_code."""
     get_stream_writer()({"status": "Searching the JUCE docs"})
@@ -285,7 +312,7 @@ def retrieve_docs(state: VSTInfo) -> dict:
         queries = []
     queries = queries or [state["description"][:1000]]
     try:
-        context, sources = rag.search(queries)
+        context, sources = rag.search(queries, rerank=lambda q, snips: rerank_docs(state["description"], q, snips))
     except Exception:  # missing index or embedding failure: write the code without the docs
         context, sources = "", []
     if context:
