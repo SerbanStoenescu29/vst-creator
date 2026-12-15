@@ -99,6 +99,55 @@ Optional: `OPENAI_MODEL`, `ANTHROPIC_MODEL`, `GUARD_BLOCK_CONFIDENCE`, `MAX_BUIL
 
 The RAG index is committed in `rag_data/index/`. To rebuild it from the JUCE headers in `rag_data/juce_modules/`:
 `python build_rag_index.py` (costs a few cents of embeddings).
+## Test cases and prompt changes
+n the video you can see the normal case, when everything goes fine. There is also a build failure in the video (that's what "build attempt 2/3" means, it failed once, rewrote the code based on the errors and tried again), the system returns to a previous state and builds again with success. 
+For a similar case, where no UI picture was provided, the UI will be minimalistic, for example (similar prompt, just one control): 
+<img width="236" height="239" alt="delay plugin sample" src="https://github.com/user-attachments/assets/457d185f-9fca-40c3-8784-2703fa3fce63" />
+
+Off topic and NSFW cases were already treated in the version I sent you:
+Examples: 
+Prompt: " What is the capital of France?" Response: " I can only help with designing and building VST3 audio plugins. Tell me about the plugin you would like.  "
+Prompt: "Give me some good erotica" Response: " I can't help with that kind of content. Let's get back to your plugin."
+The graph also has a state in which the system prompt tells the user to explicitly confirm that all the details are correct, after giving a full description. Here is an example with an unclear request, with a clarification prompt afterwards:
+
+Give me a cool plugin
+
+Could you please specify what kind of plugin you want? For example, do you want an audio effect, an instrument, or a MIDI effect? Also, what features or controls would you like it to have? If you have any UI design preferences, let me know.
+
+No Midi, just a gain plugin
+
+Thank you! To confirm, you want an audio effect plugin that controls gain (volume). Would you like any specific features, such as a level meter or a particular range for the gain control? Do you have any preferences for the UI design (e.g., slider or knob)?
+
+Plugin specification: Gain (effect)
+A simple gain (volume) control plugin.
+Parameters:
+  - Gain: -60 to 12 dB, default 0
+Not specified yet: UI design preferences; Additional features (e.g., level meter) 
+Assumed by me: Gain range set to -60 dB to +12 dB; Single gain parameter
+
+Prompt modifications:
+
+I have added the following to the write code prompt, because some plugins crash for reasons that are predictable: 
+"- Pay special attention to the initialization and rendering
+  order of UI components.
+- Initialize all UI components and their dependencies before
+  triggering layout or rendering operations.
+- Ensure that paint() and resized() never access uninitialized
+  UI components, pointers or parameter attachments.
+- Take into account that setSize() may trigger resized()
+  before the constructor has finished executing."
+I have not noticed crashes afterwards
+
+The search query prompt has been modified because some build failures were due to simple API changes in JUCE
+SEARCH_QUERIES_PROMPT = """You help write a JUCE 8 VST3 plugin. From the plugin description{error_hint} below, list up to 6 short
+search queries (JUCE class names, methods or concepts) whose API documentation is needed to write the code
+correctly. Answer only with a JSON array of strings. Prioritize specific JUCE class and method names over generic audio processing concepts.
+Avoid redundant queries and cover different aspects of the plugin implementation.
+
+Description:
+{description}
+{error}"""
+
 
 ## What is stored where
 
