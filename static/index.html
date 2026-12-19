@@ -21,6 +21,16 @@
   .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: .3px; }
   .brand i { width: 12px; height: 12px; border-radius: 50%; background: linear-gradient(135deg,var(--accent2),var(--hot)); box-shadow: 0 0 12px var(--accent2); }
   .brand small { color: var(--muted); font-weight: 400; margin-left: 6px; }
+  .modal { position: fixed; inset: 0; z-index: 20; background: rgba(0,0,0,.55); display: flex; align-items: center; justify-content: center; }
+  .modal[hidden] { display: none; }
+  .modalBox { background: #1a1e24; color: #e8eaed; border: 1px solid #2a2f36; border-radius: 12px; padding: 18px; width: min(560px, 92vw); max-height: 80vh; overflow-y: auto; }
+  .modalBox h3 { margin: 0 0 6px; }
+  .prefRow { display: flex; gap: 8px; align-items: center; margin: 8px 0; flex-wrap: wrap; }
+  .prefRow b { min-width: 120px; }
+  .prefRow input { flex: 1; min-width: 160px; }
+  .modalActions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+  .danger { background: #7a2a2a; border-color: #7a2a2a; }
+  .memnote { font-size: 12px; color: #9aa0a6; margin-top: 6px; }
   .drawer { position: fixed; top: 0; bottom: 0; left: 0; z-index: 8; width: 300px; max-width: 86vw; padding: 64px 12px 12px; overflow-y: auto;
     background: #12162f; border-right: 1px solid var(--line); box-shadow: 10px 0 40px rgba(0,0,0,.45); transform: translateX(-102%); transition: transform .2s ease; }
   .drawer.open { transform: none; }
@@ -141,11 +151,25 @@
   <div class="brand"><i></i>VST3 Creator<small>For educational purposes only, non-commercial</small></div>
   <div class="actions">
     <span class="who" id="who"></span>
+    <button id="prefs" type="button">Preferences</button>
     <button id="history" type="button">History</button>
     <button id="new" type="button">New chat</button>
     <button id="logout" type="button">Sign out</button>
   </div>
 </header>
+
+<div id="prefsModal" class="modal" hidden>
+  <div class="modalBox" role="dialog" aria-label="Preferences">
+    <h3>Preferences</h3>
+    <p class="muted">The assistant stores preferences you state for future plugins and tells you when it does. Edit or delete them here.</p>
+    <div id="prefList"></div>
+    <p id="prefEmpty" class="muted" hidden>No preferences stored yet.</p>
+    <div class="modalActions">
+      <button type="button" id="prefClear" class="danger">Clear all</button>
+      <button type="button" id="prefClose">Close</button>
+    </div>
+  </div>
+</div>
 
 <aside class="drawer" id="drawer" aria-label="Saved conversations"><h3>Conversations</h3><ul id="convList"></ul></aside>
 
@@ -355,13 +379,14 @@ async function call(message, image, retry) {
     if (!r.ok) throw new Error((await r.json()).detail || r.statusText);
     const reader = r.body.getReader(), dec = new TextDecoder();
     let buf = "", final = null;
-    const calls = [];
+    const calls = [], remembered = [];
     const handle = line => {
       if (!line.trim()) return;
       const ev = JSON.parse(line);
       if (ev.node) setNode(ev.node);
       else if (ev.status) { t.textContent = ev.status + "…"; log.scrollTop = log.scrollHeight; }
       else if (ev.error) { const err = new Error(ev.error); err.retryable = !!ev.retryable; throw err; }
+      else if (ev.memory) remembered.push(ev.memory);
       else if (ev.usage) {
         calls.push(ev.usage);
       }
@@ -381,6 +406,12 @@ async function call(message, image, retry) {
     setNode(final.node);
     t.classList.remove("typing");
     t.textContent = final.reply;
+    for (const m of remembered) {
+      const note = document.createElement("div");
+      note.className = "memnote";
+      note.textContent = `Stored preference: ${m.key} = ${m.value}`;
+      t.appendChild(note);
+    }
     addUsage(t, calls);
     if (final.download_url) addDownload(t, final.thread_id);
     if (final.done) addReport(t, final.report);
@@ -482,6 +513,57 @@ async function openConversation(id) {
   drawer.classList.remove("open");
   loadList();
 }
+
+// ---- preferences the assistant stored ----
+const prefsModal = document.getElementById("prefsModal");
+async function prefsRequest(path, options = {}) {
+  const r = await fetch(path, { credentials: "same-origin", ...options });
+  if (r.status === 401) { showAuth(); throw new Error("Sign in again."); }
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.detail || r.statusText);
+  return body;
+}
+function renderPrefs(items) {
+  const list = document.getElementById("prefList");
+  list.innerHTML = "";
+  document.getElementById("prefEmpty").hidden = items.length > 0;
+  for (const it of items) {
+    const row = document.createElement("div");
+    row.className = "prefRow";
+    const name = document.createElement("b");
+    name.textContent = it.key;
+    const input = document.createElement("input");
+    input.value = it.value;
+    input.maxLength = 200;
+    const save = document.createElement("button");
+    save.textContent = "Save";
+    save.addEventListener("click", async () => {
+      try { await prefsRequest(`/api/memory/${it.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ value: input.value }) }); loadPrefs(); }
+      catch (e) { alert(e.message); }
+    });
+    const del = document.createElement("button");
+    del.textContent = "Delete";
+    del.className = "danger";
+    del.addEventListener("click", async () => {
+      try { await prefsRequest(`/api/memory/${it.id}`, { method: "DELETE" }); loadPrefs(); }
+      catch (e) { alert(e.message); }
+    });
+    row.append(name, input, save, del);
+    list.appendChild(row);
+  }
+}
+async function loadPrefs() {
+  try { renderPrefs((await prefsRequest("/api/memory")).items); }
+  catch (e) { alert(e.message); }
+}
+document.getElementById("prefs").addEventListener("click", () => { prefsModal.hidden = false; loadPrefs(); });
+document.getElementById("prefClose").addEventListener("click", () => { prefsModal.hidden = true; });
+prefsModal.addEventListener("click", (e) => { if (e.target === prefsModal) prefsModal.hidden = true; });
+document.getElementById("prefClear").addEventListener("click", async () => {
+  if (!confirm("Delete all stored preferences?")) return;
+  try { await prefsRequest("/api/memory/clear", { method: "POST" }); loadPrefs(); }
+  catch (e) { alert(e.message); }
+});
 
 document.getElementById("history").addEventListener("click", () => { drawer.classList.toggle("open"); if (drawer.classList.contains("open")) loadList(); });
 document.addEventListener("click", e => {

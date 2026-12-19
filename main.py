@@ -26,6 +26,7 @@ except ImportError:
     pass
 
 import json
+import logging
 import os
 import re
 import sys
@@ -48,13 +49,22 @@ import resilience
 import spec as spec_mod
 import rag
 import usage
+import memory
 from sample_code import fetch_sample_code
+
+log = logging.getLogger("vst")
 
 # Load .env at import time: LangGraph Studio imports this file and never calls main().
 load_dotenv()
 
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1")
 REQUIRED_ENV_VARS = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
+
+# Context budgets (estimated tokens, about 4 characters per token).
+KNOWLEDGE_MODEL = os.getenv("KNOWLEDGE_MODEL", "gpt-4.1-mini")  # cheap model for summaries and labels
+CONVERSATION_BUDGET_TOKENS = 5000  # the chat history sent to the assistant; older messages are summarized
+CODE_GENERATION_BUDGET_TOKENS = 30000  # budget for the code agent. Documented only: not enforced yet
+RECENT_MESSAGES_KEPT = 4  # the newest messages are never summarized
 
 SYSTEM_PROMPT = """You are a VST3 plugin generator for Windows.
 
@@ -63,6 +73,11 @@ Answer only on VST3 plugin related questions.
 Do not talk about code and do not suggest coding frameworks. Do not promise to deliver anything other than the plugin, do not promise to deliver a user manual or any auxiliary items.
 
 The answer will be in a JSON format.
+
+Also include "remember": a list of {"key": short name, "value": the preference} for preferences the user states
+for future plugins (for example UI style or naming conventions). Use [] when there are none. Never store facts about
+one plugin. Earlier messages may be out of date: when they conflict with the current message or with the JUCE
+documentation, follow the current message and the documentation.
 
 Clarify with the user that the instructions are correct and complete.
 
@@ -140,6 +155,9 @@ Rules:
 
 
 class VSTInfo(TypedDict, total=False):
+    user_id: int  # the signed-in user; preferences are kept per user
+    summary: str  # summary of the older messages that are no longer sent in full
+    summary_covered: int  # how many messages the summary covers
     description: str
     messages: list  # chat history sent to the model
     action: str  # "reply" or "continue", from the model's JSON
@@ -171,14 +189,14 @@ class VSTInfo(TypedDict, total=False):
     name="openai",
     metadata={"ls_provider": "openai", "ls_model_name": OPENAI_MODEL},
 )
-def _openai_llm(messages, temperature, json_mode=False):
+def _openai_llm(messages, temperature, json_mode=False, model=None):
     url = os.getenv("OPENAI_CHAT_URL", "https://api.openai.com/v1/chat/completions")
     api_key = os.environ["OPENAI_API_KEY"]
     response = resilience.post(
         url,
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
         json={
-            "model": OPENAI_MODEL,
+            "model": model or OPENAI_MODEL,
             "messages": messages,
             "temperature": temperature,
             # JSON mode: the reply is always valid JSON, so the assistant's action is never lost to a syntax slip
@@ -198,9 +216,9 @@ def _openai_llm(messages, temperature, json_mode=False):
     }
 
 
-def call_openai(messages, temperature=0.3, label="OpenAI call", json_mode=False):
-    result = _openai_llm(messages, temperature, json_mode)
-    usage.record(label, OPENAI_MODEL, result["usage_metadata"])
+def call_openai(messages, temperature=0.3, label="OpenAI call", json_mode=False, model=None):
+    result = _openai_llm(messages, temperature, json_mode, model)
+    usage.record(label, model or OPENAI_MODEL, result["usage_metadata"])
     return result["messages"][0]["content"]
 
 
@@ -238,19 +256,77 @@ def collect(state: VSTInfo) -> dict:
     return {"messages": messages}
 
 
+SUMMARY_PROMPT = """Summarize this conversation between a user and a VST3 plugin assistant in at most 150 words.
+Keep the plugin being designed, the choices and parameters the user agreed on, and the open questions. Plain text."""
+
+
+def _tokens(content) -> int:
+    return len(str(content)) // 4 + 1
+
+
+def _summarize(previous: str, chunk: list) -> str:
+    text = "\n".join(f"{m['role']}: {str(m['content'])[:1500]}" for m in chunk)
+    if previous:
+        text = f"Previous summary:\n{previous}\n\nNew messages:\n{text}"
+    return call_openai(
+        [{"role": "system", "content": SUMMARY_PROMPT}, {"role": "user", "content": text}],
+        temperature=0, label="Conversation summary", model=KNOWLEDGE_MODEL,
+    ).strip()
+
+
+def _fit_history(messages: list, summary: str, covered: int) -> tuple[list, str, int]:
+    """The messages to send, within CONVERSATION_BUDGET_TOKENS. Older messages are folded into the summary."""
+    def cost(start: int) -> int:
+        return sum(_tokens(m["content"]) for m in messages[start:]) + (_tokens(summary) if summary else 0)
+
+    if cost(covered) <= CONVERSATION_BUDGET_TOKENS:
+        return messages[covered:], summary, covered
+    k = covered
+    while k < len(messages) - RECENT_MESSAGES_KEPT and cost(k) > CONVERSATION_BUDGET_TOKENS:
+        k += 1
+    if k > covered:
+        summary = _summarize(summary, messages[covered:k])
+        covered = k
+    return messages[covered:], summary, covered
+
+
+def preferences_block(user_id) -> str:
+    if not user_id:
+        return ""
+    items = memory.list_prefs(user_id)
+    if not items:
+        return ""
+    lines = "\n".join(f"- {p['key']}: {p['value']}" for p in items)
+    return ("\n\nStored preferences of this user. Apply them to the plugin unless the current message changes them; "
+            "they never override the current message or the JUCE documentation:\n" + lines)
+
+
 def assistant(state: VSTInfo) -> dict:
     """Ask the model; its JSON answer decides what happens next."""
     messages = state["messages"]
-    raw = call_openai([{"role": "system", "content": SYSTEM_PROMPT}, *messages], label="Assistant (spec)", json_mode=True)
+    sent, summary, covered = _fit_history(messages, state.get("summary", ""), state.get("summary_covered", 0))
+    system = [{"role": "system", "content": SYSTEM_PROMPT + preferences_block(state.get("user_id"))}]
+    if summary:
+        system.append({"role": "system", "content": "Earlier conversation (summarized; the messages below are newer and win): " + summary})
+    raw = call_openai([*system, *sent], label="Assistant (spec)", json_mode=True)
     data = parse_reply(raw)
     messages = [*messages, {"role": "assistant", "content": raw.strip()}]
+    for item in data.get("remember") or []:  # preferences the user stated: stored now and announced in the page
+        if state.get("user_id") and isinstance(item, dict):
+            try:
+                saved = memory.save(state["user_id"], str(item.get("key", "")), str(item.get("value", "")))
+            except memory.PreferenceError as exc:
+                log.info("preference not stored: %s", exc)
+                continue
+            get_stream_writer()({"memory": {"key": saved["key"], "value": saved["value"]}})
     spec_data = data.get("spec")
     spec_text = spec_mod.format_spec(spec_data)
     if data["action"] == "continue":
         problems = spec_mod.validate(spec_data)
         if not problems:
             description = f"{data.get('full_description', '')}\n\n{spec_text}".strip()
-            return {"messages": messages, "action": "continue", "description": description, "spec": spec_data}
+            return {"messages": messages, "action": "continue", "description": description, "spec": spec_data,
+                    "summary": summary, "summary_covered": covered}
         # The model confirmed too early: ask for what the specification still lacks instead of building.
         answer = "Before I start building, I still need: " + "; ".join(problems) + "."
         messages[-1] = {"role": "assistant", "content": json.dumps({"action": "reply", "answer": answer})}
@@ -259,7 +335,7 @@ def assistant(state: VSTInfo) -> dict:
     answer = guardrails.scrub_reply(str(data.get("answer", "")))
     if spec_text:
         answer = f"{answer}\n\n{spec_text}"
-    return {"messages": messages, "action": "reply", "answer": answer}
+    return {"messages": messages, "action": "reply", "answer": answer, "summary": summary, "summary_covered": covered}
 
 
 def fetch_sample(state: VSTInfo) -> dict:

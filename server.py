@@ -22,6 +22,7 @@ import chats
 import guardrails
 import knowledge
 import main
+import memory
 import rag
 import resilience
 import storage
@@ -49,6 +50,7 @@ async def lifespan(_app):
     auth.init_db()
     chats.init_schema()
     knowledge.init_schema()
+    memory.init_schema()
     yield
 
 
@@ -186,7 +188,7 @@ def chat(body: ChatIn, user: dict = Depends(current_user)):
         thread_id = uuid.uuid4().hex
         _pending[thread_id] = (user["id"], "")
         config = {"configurable": {"thread_id": thread_id}}
-        graph_input = {"messages": []}
+        graph_input = {"messages": [], "user_id": user["id"]}  # preferences are kept per user
     else:
         thread_id = body.thread_id or ""
         pending = _pending.get(thread_id)
@@ -375,6 +377,40 @@ def knowledge_search(q: str = "", categories: str = "", tags: str = "",
 @app.get("/knowledge")
 def knowledge_page():
     return FileResponse(STATIC / "knowledge.html")
+
+
+# ---- preferences the assistant stored (each user sees and changes only their own) ----
+
+class PreferenceUpdate(BaseModel):
+    value: str = Field(max_length=memory.MAX_VALUE + 1)
+
+
+@app.get("/api/memory")
+def memory_list(user: dict = Depends(current_user)):
+    return {"items": memory.list_prefs(user["id"])}
+
+
+@app.patch("/api/memory/{pref_id}")
+def memory_update(pref_id: int, body: PreferenceUpdate, user: dict = Depends(current_user)):
+    try:
+        item = memory.update(user["id"], pref_id, body.value)
+    except memory.PreferenceError as e:
+        raise HTTPException(400, str(e))
+    if not item:
+        raise HTTPException(404, "Preference not found")
+    return item
+
+
+@app.delete("/api/memory/{pref_id}")
+def memory_delete(pref_id: int, user: dict = Depends(current_user)):
+    if not memory.delete(user["id"], pref_id):
+        raise HTTPException(404, "Preference not found")
+    return {"ok": True}
+
+
+@app.post("/api/memory/clear")
+def memory_clear(user: dict = Depends(current_user)):
+    return {"deleted": memory.clear(user["id"])}
 
 
 @app.get("/healthz")

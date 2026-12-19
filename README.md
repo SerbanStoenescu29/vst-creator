@@ -166,10 +166,38 @@ Documents the code writer can use, added by the admin on the `/knowledge` page (
 - **Retrieval:** the code writer searches JUCE API, DSP theory and UI design only. `rag.search` also takes a tags filter (a chunk matches if it has any of the tags). The admin can call `GET /api/knowledge/search` with `q`, `categories` and `tags` to try the filters.
 - **Not yet:** deleting a document, retrying a failed one (upload it again), OCR, and a search box on the page.
 
+## Context budgets and memory
+
+**Budgets** (estimated tokens, about 4 characters per token):
+
+| Budget | Limit | What it covers | Status |
+|---|---|---|---|
+| Conversation | 5,000 | The chat history sent to the assistant. Older messages are summarized, and the newest 4 messages are always sent in full. | Enforced (`CONVERSATION_BUDGET_TOKENS` in `main.py`) |
+| Code generation | 30,000 | The code agent's context (its prompt, tool results and its own replies) | Documented only; not enforced yet (`CODE_GENERATION_BUDGET_TOKENS`) |
+
+When the history is over the conversation budget, the oldest unsummarized messages are folded into a summary by
+`KNOWLEDGE_MODEL` (default `gpt-4.1-mini`). The summary is kept with the conversation in memory, so it is lost on a
+restart, like the rest of an open chat. Messages stored in the database are never changed; only what is sent to
+the model is trimmed.
+
+**Preferences** are the only thing kept across conversations. The assistant stores a preference when the user states
+one for future plugins, for example a UI style or a naming convention. It does this automatically, and the page
+shows "Stored preference: ..." under the reply. A preference is stored per user (`user_preferences` table) and is
+applied to later plugins unless the current message changes it.
+
+- **Preferences panel:** the Preferences button lists the stored preferences. Each can be edited or deleted, and
+  "Clear all" deletes every preference of the signed-in user after a confirmation.
+- **Scope:** every query filters by the signed-in user, so one user can't see or change another user's preferences.
+- **Priority:** the current message wins over stored preferences and earlier messages. Documented JUCE facts win over
+  both. Earlier messages can be out of date, and the prompt says so.
+
+**API:** `GET /api/memory`, `PATCH /api/memory/{id}` (new value), `DELETE /api/memory/{id}`, `POST /api/memory/clear`.
+
 ## What is stored where
 
 | Data | Where | Notes |
 |---|---|---|
+| Stored preferences (per user) | PostgreSQL, table `user_preferences` | Shown and changed in the Preferences panel; cleared by "Clear all" |
 | Accounts (scrypt-hashed passwords), conversations, messages, the "Sources and notes" report | PostgreSQL (Docker volume on the encrypted instance disk) | |
 | Built plugins (zip with VST3 and Standalone) | S3: `plugins/<conversation id>/vst3.zip` | The database keeps the S3 address; the download button redirects to a 5-minute link, issued only to the conversation's owner |
 | Uploaded UI pictures | S3: `uploads/<conversation id>/<random>.<ext>` | Saved after the input checks and guardrails pass; the message row records the location |
@@ -256,6 +284,8 @@ total; see the AWS pricing pages for your region). Deleting the stack stops all 
 | `main.py` | The LangGraph graph, prompts and nodes |
 | `agent.py` | The code-writing agent and its tools |
 | `rag.py`, `build_rag_index.py` | JUCE documentation index and search (with category and tag filters) |
+| `memory.py` | Per-user preferences the assistant stores (PostgreSQL) |
+| `usage.py` | Token counts per model call, shown under each reply |
 | `knowledge.py` | Document upload, extraction, relevance and labels, chunking, index updates, admin access |
 | `static/knowledge.html` | The admin page: upload, status, label corrections |
 | `spec.py` | The structured plugin spec: validation and display |
