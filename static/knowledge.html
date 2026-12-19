@@ -23,6 +23,12 @@
   .muted { color: #9aa0a6; font-size: 13px; }
   .msg { margin-top: 10px; font-size: 14px; }
   .msg.bad { color: #ff9d9d; }
+  .trace-row { cursor: pointer; }
+  .trace-row:hover { background: #1d2633; }
+  .span { border-left: 3px solid #2a2f36; padding: 4px 10px; margin: 6px 0; }
+  .span.err { border-color: #c0392b; }
+  .span.fallback { border-color: #d4a017; }
+  pre.detail { white-space: pre-wrap; word-break: break-word; background: #0f1216; padding: 8px; border-radius: 6px; font-size: 12px; max-height: 300px; overflow: auto; }
   .drop { border: 2px dashed #3a4048; border-radius: 10px; padding: 28px; text-align: center; cursor: pointer; transition: all .15s; }
   .drop.over { border-color: #8ab4f8; background: #1d2633; }
   .drop.busy { opacity: .6; pointer-events: none; }
@@ -66,6 +72,19 @@
         <tbody id="rows"><tr><td colspan="4" class="muted">Loading...</td></tr></tbody>
       </table>
     </div>
+  </div>
+  <div class="card" id="tracesCard" hidden>
+    <h1>Traces</h1>
+    <p class="muted">Every chat turn and upload, kept 30 days. Sensitive data is redacted before storage. Only the admin can see this.</p>
+    <div style="display:flex; gap:8px; margin-bottom:10px;">
+      <input id="traceConv" placeholder="conversation id (optional)" style="flex:1;">
+      <button type="button" id="traceRefresh">Refresh</button>
+    </div>
+    <table>
+      <thead><tr><th>When</th><th>Kind</th><th>Status</th><th>Time</th><th>Tokens (in/out)</th><th>Cost (est.)</th><th>Trace</th></tr></thead>
+      <tbody id="traceRows"><tr><td colspan="7" class="muted">Loading...</td></tr></tbody>
+    </table>
+    <div id="traceDetail"></div>
   </div>
 </main>
 
@@ -117,6 +136,7 @@ function render(docs) {
 
 async function refresh() {
   try {
+    loadTraces();
     const data = await api("/api/knowledge/documents");
     categories = data.categories;
     $("gate").hidden = true;
@@ -235,6 +255,66 @@ api("/api/me").then((me) => {
   $("gate").hidden = false;
   $("gate").querySelector("form").hidden = true;
 });
+// ---- traces ----
+function fmtCost(v) { return v == null ? "-" : "$" + Number(v).toFixed(4); }
+async function loadTraces() {
+  const conv = $("traceConv").value.trim();
+  $("tracesCard").hidden = false;
+  try {
+    const data = await api("/api/traces?limit=50" + (conv ? "&conversation=" + encodeURIComponent(conv) : ""));
+    const rows = $("traceRows");
+    rows.innerHTML = "";
+    if (!data.traces.length) { rows.innerHTML = '<tr><td colspan="7" class="muted">No traces yet.</td></tr>'; return; }
+    for (const t of data.traces) {
+      const tr = document.createElement("tr");
+      tr.className = "trace-row";
+      const cells = [t.started_at.slice(0, 19).replace("T", " "), t.kind, t.status,
+        (t.duration_ms / 1000).toFixed(1) + " s", `${t.input_tokens} / ${t.output_tokens}`, fmtCost(t.cost_usd), t.id.slice(0, 8)];
+      cells.forEach((c) => { const td = document.createElement("td"); td.textContent = c; tr.appendChild(td); });
+      tr.addEventListener("click", () => showTrace(t.id));
+      rows.appendChild(tr);
+    }
+  } catch (e) {
+    $("traceRows").innerHTML = `<tr><td colspan="7" class="error"></td></tr>`;
+    $("traceRows").querySelector(".error").textContent = e.message;
+  }
+}
+async function showTrace(id) {
+  const t = await api(`/api/traces/${encodeURIComponent(id)}`);
+  const box = $("traceDetail");
+  box.innerHTML = "";
+  const head = document.createElement("p");
+  head.className = "muted";
+  head.textContent = `Trace ${t.id} · ${t.kind} · ${t.status} · ${(t.duration_ms / 1000).toFixed(1)} s · ` +
+    `${t.input_tokens} in / ${t.output_tokens} out · ${fmtCost(t.cost_usd)} (estimate) · conversation ${t.conversation_id || "-"}`;
+  box.appendChild(head);
+  for (const sp of t.spans) {
+    const div = document.createElement("div");
+    div.className = "span" + (sp.error ? " err" : sp.event ? " fallback" : "");
+    const title = document.createElement("div");
+    title.textContent = `${sp.name}${sp.attrs && sp.attrs.label ? " · " + sp.attrs.label : ""}` +
+      (sp.event ? "" : ` · ${sp.ms} ms`) + (sp.error ? ` · ERROR: ${sp.error}` : "");
+    div.appendChild(title);
+    const attrs = { ...sp.attrs };
+    const prompt = attrs.prompt; delete attrs.prompt;
+    const pre = document.createElement("pre");
+    pre.className = "detail";
+    pre.textContent = JSON.stringify(attrs, null, 2);
+    div.appendChild(pre);
+    if (prompt) {
+      const d = document.createElement("details");
+      const sum = document.createElement("summary");
+      sum.textContent = `prompt (fingerprint ${attrs.prompt_fingerprint || "-"})`;
+      const p = document.createElement("pre");
+      p.className = "detail";
+      p.textContent = prompt;
+      d.append(sum, p);
+      div.appendChild(d);
+    }
+    box.appendChild(div);
+  }
+}
+$("traceRefresh").addEventListener("click", loadTraces);
 </script>
 </body>
 </html>

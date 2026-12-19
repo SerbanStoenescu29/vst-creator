@@ -193,6 +193,45 @@ applied to later plugins unless the current message changes it.
 
 **API:** `GET /api/memory`, `PATCH /api/memory/{id}` (new value), `DELETE /api/memory/{id}`, `POST /api/memory/clear`.
 
+## Observability
+
+Every chat turn and every knowledge upload is a **trace**. A trace has one **span** per step, with its start time,
+duration, and attributes. The spans cover:
+
+- **Model calls:** the label, the model, input and output tokens, an estimated cost, the prompt (see below), and the
+  model's answer.
+- **Retrieval and reranking:** the queries, the sources and scores, and a `fallback` event when reranking or
+  retrieval fell back.
+- **Context:** the history sent, and whether older messages were summarized.
+- **Tool calls of the code agent:** the tool, its input, a summary of its result, and whether it failed.
+- **Errors and decisions:** `guardrail` (a blocked message), `rejected` (a document refused), and `fallback`.
+
+**What is stored and what is not.** Before anything is stored or logged, secrets are removed (API keys, tokens,
+passwords) and personal data is masked (e-mail addresses, phone and card-like numbers). Each prompt is stored in full
+after that redaction, with a **prompt fingerprint**: a SHA-256 prefix that is the same for the same prompt, so two runs
+can be compared without reading the text. Uploaded pictures are not stored. Each trace is deleted after **30 days**;
+cleanup runs at start-up and at most once an hour.
+
+**Who can see them.** Only the admin, with the same access as the knowledge page (`/knowledge`, after the admin
+password). The API is `GET /api/traces` (optionally `?conversation=<id>`) and `GET /api/traces/<id>`. Other users get
+404. Traces also go to the server log as one line each (`trace <id> kind=... status=... tokens=... cost=...`).
+
+**Costs** are estimates from the list prices in `tracing.py` (`PRICES`). Check them against the provider's price list.
+Models that are not listed show no cost. LangSmith tracing stays on as well.
+
+**Example: a rejected document.** The admin uploaded a flight booking as `ticket_example.docx`. It was shown as
+`failed` with "Rejected: this document is not about audio plugins...". The trace (`c05e9895`, kind `knowledge`) has
+two spans:
+
+1. `model_call` (label "Document labels", model `gpt-4.1-mini`, 1,034 ms, 212 input and 22 output tokens, $0.00012).
+   Its `response` is `{"relevant": false, "category": null, "tags": [], "juce_version": null}`, so the model judged
+   the text unrelated to audio plugins. The prompt fingerprint is `4e59f0c2d256`, so the same prompt was used by
+   every upload.
+2. `rejected` (an event with no duration), with the reason.
+
+Reading the two spans together shows the cause was the relevance decision, not a fault in extraction or the index.
+If a valid audio document is rejected, its `response` shows which judgement to look at.
+
 ## What is stored where
 
 | Data | Where | Notes |
@@ -286,6 +325,7 @@ total; see the AWS pricing pages for your region). Deleting the stack stops all 
 | `rag.py`, `build_rag_index.py` | JUCE documentation index and search (with category and tag filters) |
 | `memory.py` | Per-user preferences the assistant stores (PostgreSQL) |
 | `usage.py` | Token counts per model call, shown under each reply |
+| `tracing.py` | Traces and spans: redaction, prompt fingerprints, cost estimates, 30-day cleanup |
 | `knowledge.py` | Document upload, extraction, relevance and labels, chunking, index updates, admin access |
 | `static/knowledge.html` | The admin page: upload, status, label corrections |
 | `spec.py` | The structured plugin spec: validation and display |

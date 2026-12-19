@@ -9,11 +9,13 @@ Tools:
 
 import os
 import re
+import time
 
 import resilience
 from langsmith import traceable
 
 import rag
+import tracing
 import usage
 
 MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5-5")
@@ -121,6 +123,12 @@ def _call(system: str, messages: list) -> dict:
     return data
 
 
+def _latest_text(messages: list) -> str:
+    """The newest message sent to the model (the earlier ones are the same as in the previous step)."""
+    last = messages[-1]
+    return f"[{last['role']}]\n{last['content']}"
+
+
 def run(system: str, sample_code: dict, on_status=lambda text: None) -> tuple[dict, list, dict]:
     """Run the agent. Returns (the four files, a trace of the tool calls, {"ungrounded": [...], "assumptions": [...]}).
 
@@ -129,7 +137,12 @@ def run(system: str, sample_code: dict, on_status=lambda text: None) -> tuple[di
     messages = [{"role": "user", "content": "Write the plugin now. Use the tools, then call submit_plugin."}]
     trace = []
     for step in range(MAX_STEPS):
-        reply = _call(system, messages)
+        with tracing.span("model_call", label=f"Code agent, step {step + 1}", model=MODEL,
+                          prompt_fingerprint=tracing.fingerprint(system), prompt=_latest_text(messages)) as s:
+            reply = _call(system, messages)
+            u = reply["usage_metadata"]
+            s["attrs"].update(input_tokens=u["input_tokens"], output_tokens=u["output_tokens"],
+                              cost_usd=tracing.cost_of(MODEL, u["input_tokens"], u["output_tokens"]), messages=len(messages))
         usage.record(f"Code agent, step {step + 1}", MODEL, reply["usage_metadata"])
         blocks = reply["content"]
         messages.append({"role": "assistant", "content": blocks})
@@ -140,6 +153,7 @@ def run(system: str, sample_code: dict, on_status=lambda text: None) -> tuple[di
         results = []
         for call in calls:
             name, args = call["name"], call.get("input") or {}
+            started = time.time()
             is_error = False
             sources = None
             if name == "search_juce_docs":
@@ -169,6 +183,8 @@ def run(system: str, sample_code: dict, on_status=lambda text: None) -> tuple[di
             if sources:
                 entry["sources"] = sources
             trace.append(entry)
+            tracing.record("tool", int((time.time() - started) * 1000), tool=name, input=str(args)[:2000],
+                           result=summary, is_error=is_error, **({"sources": sources} if sources else {}))
             results.append({"type": "tool_result", "tool_use_id": call["id"], "content": out, "is_error": is_error})
         messages.append({"role": "user", "content": results})
     raise RuntimeError(f"The code agent did not submit a plugin within {MAX_STEPS} steps")

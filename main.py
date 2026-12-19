@@ -50,6 +50,7 @@ import spec as spec_mod
 import rag
 import usage
 import memory
+import tracing
 from sample_code import fetch_sample_code
 
 log = logging.getLogger("vst")
@@ -216,9 +217,27 @@ def _openai_llm(messages, temperature, json_mode=False, model=None):
     }
 
 
+def prompt_text(messages: list) -> str:
+    """The messages as plain text for a trace. Pictures are replaced by a marker (their data is not stored)."""
+    parts = []
+    for m in messages:
+        content = m.get("content")
+        if isinstance(content, list):
+            content = "\n".join("[picture]" if p.get("type") == "image_url" else str(p.get("text", "")) for p in content)
+        parts.append(f"[{m.get('role')}]\n{content}")
+    return "\n\n".join(parts)
+
+
 def call_openai(messages, temperature=0.3, label="OpenAI call", json_mode=False, model=None):
-    result = _openai_llm(messages, temperature, json_mode, model)
-    usage.record(label, model or OPENAI_MODEL, result["usage_metadata"])
+    model_name = model or OPENAI_MODEL
+    system = next((m.get("content") for m in messages if m.get("role") == "system"), "")
+    with tracing.span("model_call", label=label, model=model_name, prompt_fingerprint=tracing.fingerprint(str(system)),
+                      prompt=prompt_text(messages)) as s:
+        result = _openai_llm(messages, temperature, json_mode, model)
+        u = result["usage_metadata"]
+        s["attrs"].update(input_tokens=u["input_tokens"], output_tokens=u["output_tokens"],
+                          cost_usd=tracing.cost_of(model_name, u["input_tokens"], u["output_tokens"]))
+    usage.record(label, model_name, u)
     return result["messages"][0]["content"]
 
 
@@ -401,12 +420,15 @@ def retrieve_docs(state: VSTInfo) -> dict:
         queries = []
     queries = queries or [state["description"][:1000]]
     try:
-        context, sources = rag.search(
-            queries,
-            rerank=lambda q, snips: rerank_docs(state["description"], q, snips),
-            categories=CODING_CATEGORIES,
-        )
-    except Exception:  # missing index or embedding failure: write the code without the docs
+        with tracing.span("retrieve", queries=queries, categories=sorted(CODING_CATEGORIES)) as s:
+            context, sources = rag.search(
+                queries,
+                rerank=lambda q, snips: rerank_docs(state["description"], q, snips),
+                categories=CODING_CATEGORIES,
+            )
+            s["attrs"].update(chunks_chars=len(context), sources=sources)
+    except Exception as exc:  # missing index or embedding failure: write the code without the docs
+        tracing.event("fallback", step="retrieve", reason=str(exc)[:200], effect="code written without JUCE docs")
         context, sources = "", []
     if context:
         context = f"Relevant JUCE 8.0.8 API documentation (use it to get the signatures right):\n\n{context}\n\n"

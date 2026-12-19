@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator, model_v
 import rag
 import resilience
 import storage
+import tracing
 from auth import _connect
 
 log = logging.getLogger("vst")
@@ -191,17 +192,23 @@ _JUCE_VERSION = re.compile(r"JUCE[\s_-]*v?(\d+\.\d+\.\d+)", re.I)
 
 def label_document(markdown: str, title: str) -> dict:
     prompt = LABEL_PROMPT.format(categories=" / ".join(f'"{c}"' for c in CATEGORIES), title=title, text=markdown[:6000])
-    response = resilience.post(
-        os.getenv("OPENAI_CHAT_URL", "https://api.openai.com/v1/chat/completions"),
-        headers={"Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}"},
-        json={
-            "model": KNOWLEDGE_MODEL,
-            "temperature": 0,
-            "response_format": {"type": "json_object"},
-            "messages": [{"role": "user", "content": prompt}],
-        },
-        timeout=120,
-    )
+    with tracing.span("model_call", label="Document labels", model=KNOWLEDGE_MODEL,
+                      prompt_fingerprint=tracing.fingerprint(LABEL_PROMPT), prompt=prompt) as s:
+        response = resilience.post(
+            os.getenv("OPENAI_CHAT_URL", "https://api.openai.com/v1/chat/completions"),
+            headers={"Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}"},
+            json={
+                "model": KNOWLEDGE_MODEL,
+                "temperature": 0,
+                "response_format": {"type": "json_object"},
+                "messages": [{"role": "user", "content": prompt}],
+            },
+            timeout=120,
+        )
+        used = response.json().get("usage") or {}
+        n_in, n_out = int(used.get("prompt_tokens", 0)), int(used.get("completion_tokens", 0))
+        s["attrs"].update(input_tokens=n_in, output_tokens=n_out, cost_usd=tracing.cost_of(KNOWLEDGE_MODEL, n_in, n_out),
+                           response=response.json()["choices"][0]["message"]["content"])
     answer = json.loads(response.json()["choices"][0]["message"]["content"])
     juce_version = answer.get("juce_version")
     if not juce_version:  # the text may name the version even when the model did not report it
@@ -318,15 +325,23 @@ def _meta_dict(doc_id: str, source: str, title: str, label: dict, version: int, 
 
 def process(doc_id: str, path: Path, ext: str, source: str, user_id: int | None) -> None:
     """Run in a background thread. Every failure ends with status 'failed' and the reason."""
+    trace = tracing.start("knowledge", user_id, doc_id)
+    status = "ok"
     try:
         _process(doc_id, path, ext, source)
     except ProcessingError as exc:
+        status = "failed"
+        tracing.event("rejected", reason=str(exc))
         _set(doc_id, status="failed", error=str(exc))
     except ValidationError as exc:
+        status = "failed"
         _set(doc_id, status="failed", error=exc.errors()[0]["msg"].removeprefix("Value error, "))
     except Exception as exc:  # unexpected: keep the detail in the log, show a short reason
+        status = "error"
         log.exception("processing %s failed", doc_id)
         _set(doc_id, status="failed", error="Unexpected error while processing. Check the server log.")
+    finally:
+        tracing.finish(trace, status)
 
 
 def _process(doc_id: str, path: Path, ext: str, source: str) -> None:
@@ -350,7 +365,8 @@ def _process(doc_id: str, path: Path, ext: str, source: str) -> None:
         raise ProcessingError("The document has no text to index.")
     header = f"[{source.replace(']', ')')}] {title} ({label['category']})\n"
     texts = [header + c for c in chunks]
-    vectors = np.vstack([rag.embed(texts[i : i + 100]) for i in range(0, len(texts), 100)])
+    with tracing.span("embedding", chunks=len(texts), model=rag.EMBED_MODEL):
+        vectors = np.vstack([rag.embed(texts[i : i + 100]) for i in range(0, len(texts), 100)])
     labels = [{"category": label["category"], "tags": label["tags"], "doc_id": doc_id} for _ in texts]
     rag.update_index(doc_id, texts, vectors, labels)
 

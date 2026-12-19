@@ -4,6 +4,7 @@ import hmac
 import json
 import logging
 import os
+import queue
 import threading
 import time
 import uuid
@@ -24,6 +25,7 @@ import knowledge
 import main
 import memory
 import rag
+import tracing
 import resilience
 import storage
 
@@ -51,6 +53,8 @@ async def lifespan(_app):
     chats.init_schema()
     knowledge.init_schema()
     memory.init_schema()
+    tracing.init_schema()
+    tracing.cleanup_old(force=True)
     yield
 
 
@@ -214,6 +218,9 @@ def chat(body: ChatIn, user: dict = Depends(current_user)):
                 "node": state.next[0],
                 "blocked": category,
             }
+            trace = tracing.start("chat", user["id"], thread_id)
+            tracing.event("guardrail", category=category)
+            tracing.finish(trace, "blocked")
             return StreamingResponse(iter([json.dumps({"final": blocked}) + "\n"]), media_type="application/x-ndjson")
         graph_input = Command(resume={"text": body.message, "image": body.image or ""})
         if pending:  # first message: the conversation is saved from here on
@@ -227,31 +234,51 @@ def chat(body: ChatIn, user: dict = Depends(current_user)):
         chats.set_title_from(thread_id, body.message)
 
     def events():
-        with _lock_for(thread_id):
-            last = {}
+        # The turn runs on its own thread, which owns its trace (the stream's own threads do not keep the trace).
+        out: queue.Queue = queue.Queue()
+
+        traced = body.message is not None or body.retry  # opening a new chat makes no model call: not traced
+
+        def work():
+            trace = tracing.start("chat", user["id"], thread_id) if traced else None
+            status = "ok"
             try:
-                for mode, chunk in app_graph.stream(graph_input, config, stream_mode=["custom", "values", "tasks"]):
-                    if mode == "custom":
-                        yield json.dumps(chunk) + "\n"
-                    elif mode == "tasks":
-                        if "input" in chunk:  # a node is starting
-                            yield json.dumps({"node": chunk["name"]}) + "\n"
-                    else:
-                        last = chunk
-                event = _final_event(thread_id, last)
-                waiting = app_graph.get_state(config).next
-                event["node"] = waiting[0] if waiting else "END"
-                if thread_id in _pending:
-                    _pending[thread_id] = (user["id"], event["reply"])
-                else:
-                    chats.add_message(thread_id, "assistant", event["reply"], bool(event.get("download_url")), event.get("report"))
-                    if event.get("download_url"):
-                        stored = storage.upload_file(last["plugin_zip"], f"plugins/{thread_id}/vst3.zip", "application/zip")
-                        chats.set_plugin(thread_id, stored or last["plugin_zip"])
-                yield json.dumps({"final": event}) + "\n"
-            except Exception as e:  # surface failures to the page instead of cutting the stream
-                message, retryable = resilience.friendly_error(e)
-                yield json.dumps({"error": message, "retryable": retryable}) + "\n"
+                with _lock_for(thread_id):
+                    last = {}
+                    try:
+                        for mode, chunk in app_graph.stream(graph_input, config, stream_mode=["custom", "values", "tasks"]):
+                            if mode == "custom":
+                                out.put(json.dumps(chunk) + "\n")
+                            elif mode == "tasks":
+                                if "input" in chunk:  # a node is starting
+                                    out.put(json.dumps({"node": chunk["name"]}) + "\n")
+                            else:
+                                last = chunk
+                        event = _final_event(thread_id, last)
+                        waiting = app_graph.get_state(config).next
+                        event["node"] = waiting[0] if waiting else "END"
+                        if thread_id in _pending:
+                            _pending[thread_id] = (user["id"], event["reply"])
+                        else:
+                            chats.add_message(thread_id, "assistant", event["reply"], bool(event.get("download_url")), event.get("report"))
+                            if event.get("download_url"):
+                                stored = storage.upload_file(last["plugin_zip"], f"plugins/{thread_id}/vst3.zip", "application/zip")
+                                chats.set_plugin(thread_id, stored or last["plugin_zip"])
+                        out.put(json.dumps({"final": event}) + "\n")
+                    except Exception as e:  # surface failures to the page instead of cutting the stream
+                        status = "error"
+                        message, retryable = resilience.friendly_error(e)
+                        out.put(json.dumps({"error": message, "retryable": retryable}) + "\n")
+            finally:
+                tracing.finish(trace, status)
+                out.put(None)
+
+        threading.Thread(target=work, daemon=True).start()
+        while True:
+            item = out.get()
+            if item is None:
+                break
+            yield item
 
     return StreamingResponse(events(), media_type="application/x-ndjson")
 
@@ -372,6 +399,21 @@ def knowledge_search(q: str = "", categories: str = "", tags: str = "",
     wanted = [t.strip() for t in tags.split(",") if t.strip()] or None
     text, sources = rag.search([query], per_query=6, max_chars=6000, categories=cats, tags=wanted)
     return {"text": text, "sources": sources}
+
+
+# ---- traces (admin only: the same protection as the knowledge page) ----
+
+@app.get("/api/traces")
+def traces_list(conversation: str = "", limit: int = 50, user: dict = Depends(knowledge_admin)):
+    return {"traces": tracing.list_traces(limit, conversation or None)}
+
+
+@app.get("/api/traces/{trace_id}")
+def trace_get(trace_id: str, user: dict = Depends(knowledge_admin)):
+    trace = tracing.get_trace(trace_id)
+    if not trace:
+        raise HTTPException(404, "Trace not found")
+    return trace
 
 
 @app.get("/knowledge")

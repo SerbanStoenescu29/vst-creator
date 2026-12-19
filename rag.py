@@ -179,7 +179,9 @@ def _order(queries: list[str], chunks: list[str], rerank) -> list[int]:
         return list(range(len(chunks)))
     try:
         order = rerank(queries, [c[:RERANK_SNIPPET] for c in chunks])
-    except Exception:  # a failed rerank must not lose the docs: use the cosine order
+    except Exception as exc:  # a failed rerank must not lose the docs: use the cosine order
+        import tracing
+        tracing.event("fallback", step="rerank", reason=str(exc)[:200], effect="cosine order kept")
         return list(range(len(chunks)))
     seen = []
     for i in order:
