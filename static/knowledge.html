@@ -129,7 +129,10 @@ function render(docs) {
       <td><span class="status ${esc(d.status)}">${esc(statusLabel(d))}</span>
           ${d.error ? `<div class="error">${esc(d.error)}</div>` : ""}</td>
       <td>${labels}</td>
-      <td class="muted">${d.labels_corrected ? "labels corrected by admin" : ""}<br>${esc(d.updated_at.slice(0, 16).replace("T", " "))}</td>
+      <td class="muted">${d.labels_corrected ? "labels corrected by admin" : ""}<br>${esc(d.updated_at.slice(0, 16).replace("T", " "))}
+        ${d.archived ? '<span class="status">archived</span>' : ""}
+        ${d.status === "indexed" ? `<div><button data-id="${esc(d.id)}" data-archive="${d.archived ? "0" : "1"}" class="arch">${d.archived ? "Restore" : "Archive"}</button>
+        <button data-id="${esc(d.id)}" class="del danger">Delete</button></div>` : ""}</td>
     </tr>`;
   }).join("");
 }
@@ -315,6 +318,28 @@ async function showTrace(id) {
   }
 }
 $("traceRefresh").addEventListener("click", loadTraces);
+
+// ---- archive, restore, delete ----
+$("rows").addEventListener("click", async (ev) => {
+  const arch = ev.target.closest("button.arch");
+  const del = ev.target.closest("button.del");
+  if (!arch && !del) return;
+  const id = (arch || del).dataset.id;
+  try {
+    if (arch) {
+      await api(`/api/knowledge/documents/${encodeURIComponent(id)}/archive`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ archived: arch.dataset.archive === "1" }),
+      });
+    } else {
+      if (!confirm("Delete this document for good? Its chunks, files and index entries are removed.")) return;
+      await api(`/api/knowledge/documents/${encodeURIComponent(id)}`, { method: "DELETE" });
+    }
+    refresh();
+  } catch (e) {
+    alert(e.message);
+  }
+});
 </script>
 </body>
 </html>

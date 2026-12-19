@@ -416,6 +416,31 @@ def trace_get(trace_id: str, user: dict = Depends(knowledge_admin)):
     return trace
 
 
+class Archive(BaseModel):
+    archived: bool
+
+
+@app.post("/api/knowledge/documents/{doc_id}/archive")
+def knowledge_archive(doc_id: str, body: Archive, user: dict = Depends(knowledge_admin)):
+    try:
+        return knowledge.archive_document(doc_id, body.archived)
+    except KeyError:
+        raise HTTPException(404, "Document not found")
+    except knowledge.ProcessingError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.delete("/api/knowledge/documents/{doc_id}")
+def knowledge_delete(doc_id: str, user: dict = Depends(knowledge_admin)):
+    try:
+        knowledge.delete_document(doc_id)
+    except KeyError:
+        raise HTTPException(404, "Document not found")
+    except knowledge.ProcessingError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
+
+
 @app.get("/knowledge")
 def knowledge_page():
     return FileResponse(STATIC / "knowledge.html")

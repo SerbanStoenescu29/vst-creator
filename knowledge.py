@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import threading
 import time
 import uuid
@@ -67,6 +68,7 @@ CREATE TABLE IF NOT EXISTS documents (
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS documents_source_idx ON documents (source);
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT false;
 """
 
 
@@ -259,7 +261,7 @@ def init_schema() -> None:
 
 def _row(row) -> dict:
     keys = ("id", "source", "title", "category", "tags", "version", "status", "error", "content_hash",
-            "juce_version", "chunk_count", "labels_corrected", "created_at", "updated_at")
+            "juce_version", "chunk_count", "labels_corrected", "archived", "created_at", "updated_at")
     out = dict(zip(keys, row))
     out["created_at"] = out["created_at"].isoformat()
     out["updated_at"] = out["updated_at"].isoformat()
@@ -267,7 +269,7 @@ def _row(row) -> dict:
 
 
 _COLUMNS = ("id, source, title, category, tags, version, status, error, content_hash, juce_version, "
-            "chunk_count, labels_corrected, created_at, updated_at")
+            "chunk_count, labels_corrected, archived, created_at, updated_at")
 
 
 def list_documents() -> list[dict]:
@@ -279,6 +281,13 @@ def list_documents() -> list[dict]:
 def get_document(doc_id: str) -> dict | None:
     with _connect() as conn:
         row = conn.execute(f"SELECT {_COLUMNS} FROM documents WHERE id = %s", (doc_id,)).fetchone()
+    return _row(row) if row else None
+
+
+def find_by_hash(content_hash: str, exclude_id: str = "") -> dict | None:
+    with _connect() as conn:
+        row = conn.execute(f"SELECT {_COLUMNS} FROM documents WHERE content_hash = %s AND id <> %s AND status = 'indexed'",
+                           (content_hash, exclude_id)).fetchone()
     return _row(row) if row else None
 
 
@@ -344,15 +353,23 @@ def process(doc_id: str, path: Path, ext: str, source: str, user_id: int | None)
         tracing.finish(trace, status)
 
 
+def _embedding_input(header: str, chunk: str) -> str:
+    """The exact text that is embedded. Labels are not part of it, so a label change never needs a new embedding."""
+    return header + chunk
+
+
 def _process(doc_id: str, path: Path, ext: str, source: str) -> None:
     doc = get_document(doc_id)
     title = Path(source).stem[:200] or "Untitled"
     _set(doc_id, status="extracting", error=None)
     markdown = extract_markdown(path, ext)
     content_hash = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
-    if doc["content_hash"] == content_hash and doc["status"] == "indexed":
-        _set(doc_id, status="indexed")  # same content re-uploaded: nothing to do
+    if doc["content_hash"] == content_hash:  # the hash is stored only after a successful index: same file, nothing to do
+        _set(doc_id, status="indexed")
         return
+    other = find_by_hash(content_hash, exclude_id=doc_id)
+    if other:  # the same content under another name: reject instead of storing a second copy
+        raise ProcessingError(f"Rejected: this content is already in the knowledge base as '{other['source']}'.")
     _set(doc_id, status="labeling")
     label = label_document(markdown, title)
     version = doc["version"] if doc["content_hash"] is None else doc["version"] + 1
@@ -363,12 +380,22 @@ def _process(doc_id: str, path: Path, ext: str, source: str) -> None:
     chunks = chunk_markdown(markdown)
     if not chunks:
         raise ProcessingError("The document has no text to index.")
-    header = f"[{source.replace(']', ')')}] {title} ({label['category']})\n"
-    texts = [header + c for c in chunks]
-    with tracing.span("embedding", chunks=len(texts), model=rag.EMBED_MODEL):
-        vectors = np.vstack([rag.embed(texts[i : i + 100]) for i in range(0, len(texts), 100)])
-    labels = [{"category": label["category"], "tags": label["tags"], "doc_id": doc_id} for _ in texts]
-    rag.update_index(doc_id, texts, vectors, labels)
+    header = f"[{source.replace(']', ')')}] {title}\n"
+    texts = [_embedding_input(header, c) for c in chunks]
+    hashes = [hashlib.sha256(t.encode("utf-8")).hexdigest() for t in texts]
+    known = rag.reusable_vectors(doc_id)  # vectors of the previous version, by embedding-input hash
+    missing = [i for i, h in enumerate(hashes) if h not in known]
+    with tracing.span("embedding", chunks=len(texts), reused=len(texts) - len(missing), embedded=len(missing),
+                      model=rag.EMBED_MODEL):
+        fresh = {}
+        for start_i in range(0, len(missing), 100):
+            batch = missing[start_i : start_i + 100]
+            for i, vec in zip(batch, rag.embed([texts[i] for i in batch])):
+                fresh[i] = vec
+    vectors = np.vstack([fresh[i] if i in fresh else known[h] for i, h in enumerate(hashes)])
+    labels = [{"category": label["category"], "tags": label["tags"], "doc_id": doc_id, "hash": h,
+               "archived": bool(doc.get("archived"))} for h in hashes]
+    rag.update_index(doc_id, texts, vectors, labels)  # replaces every chunk of the previous version
 
     final = _meta_dict(doc_id, source, title, label, version, content_hash, "indexed")
     DocMeta(**final)
@@ -381,6 +408,39 @@ def _process(doc_id: str, path: Path, ext: str, source: str) -> None:
     if storage.enabled():  # keep the index copy on S3 in step with the local one
         for name in ("chunks.json", "labels.json", "vectors.npy"):
             storage.upload_file(rag.INDEX_DIR / name, f"knowledge/index/{name}")
+
+
+def archive_document(doc_id: str, archived: bool) -> dict:
+    """Hide a document from retrieval (archived) or show it again. Its chunks and files are kept."""
+    doc = get_document(doc_id)
+    if not doc:
+        raise KeyError(doc_id)
+    if doc["status"] != "indexed":
+        raise ProcessingError("Only indexed documents can be archived or restored.")
+    rag.set_archived(doc_id, archived)
+    _set(doc_id, archived=archived)
+    _write_metadata(doc, {"document_id": doc_id, "archived": archived, "status": "indexed"})
+    if storage.enabled():
+        storage.upload_file(rag.INDEX_DIR / "labels.json", "knowledge/index/labels.json")
+    return get_document(doc_id)
+
+
+def delete_document(doc_id: str) -> None:
+    """Remove a document for good: its chunks, its row, and its files (local and S3)."""
+    doc = get_document(doc_id)
+    if not doc:
+        raise KeyError(doc_id)
+    if doc["status"] in ("queued", "extracting", "labeling", "embedding"):
+        raise ProcessingError("A document that is still being processed cannot be deleted yet.")
+    rag.update_index(doc_id, [], None, [])
+    with _connect() as conn:
+        conn.execute("DELETE FROM documents WHERE id = %s", (doc_id,))
+    shutil.rmtree(KNOWLEDGE_DIR / doc_id, ignore_errors=True)
+    storage.delete_prefix(f"knowledge/docs/{doc_id}/")
+    if storage.enabled():
+        storage.upload_file(rag.INDEX_DIR / "labels.json", "knowledge/index/labels.json")
+        storage.upload_file(rag.INDEX_DIR / "chunks.json", "knowledge/index/chunks.json")
+        storage.upload_file(rag.INDEX_DIR / "vectors.npy", "knowledge/index/vectors.npy")
 
 
 def start_upload(data: bytes, filename: str, user_id: int) -> dict:

@@ -164,6 +164,34 @@ def set_labels(doc_id: str, category: str, tags: list[str]) -> int:
     return changed
 
 
+def reusable_vectors(doc_id: str) -> dict[str, np.ndarray]:
+    """The stored vectors of a document's chunks, by the hash of their embedding input (for re-embedding)."""
+    loaded = _load()
+    if not loaded:
+        return {}
+    _, vectors, labels = loaded
+    return {lab["hash"]: vectors[i] for i, lab in enumerate(labels) if lab.get("doc_id") == doc_id and lab.get("hash")}
+
+
+def set_archived(doc_id: str, archived: bool) -> int:
+    """Hide (or show again) a document's chunks in retrieval. Nothing is re-embedded."""
+    with _lock:
+        loaded = _load()
+        if loaded is None:
+            return 0
+        chunks, vectors, labels = loaded
+        changed = 0
+        for lab in labels:
+            if lab.get("doc_id") == doc_id:
+                lab["archived"] = archived
+                changed += 1
+        if changed:
+            _write(INDEX_DIR, chunks, vectors, labels)
+            global _index
+            _index = None
+    return changed
+
+
 def document_chunks(doc_id: str) -> int:
     loaded = _load()
     return sum(1 for lab in loaded[2] if lab.get("doc_id") == doc_id) if loaded else 0
@@ -205,7 +233,8 @@ def search(queries: list[str], per_query: int = 4, max_chars: int = 14000, reran
     chunks, vectors, labels = index
     wanted = {t.lower() for t in tags} if tags else None
     allowed = np.array([
-        (categories is None or lab.get("category") in categories)
+        not lab.get("archived")
+        and (categories is None or lab.get("category") in categories)
         and (wanted is None or bool(wanted.intersection(lab.get("tags") or [])))
         for lab in labels
     ])

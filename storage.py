@@ -111,6 +111,22 @@ def download_file(key: str, dest: str | Path) -> bool:
         return False
 
 
+def delete_prefix(prefix: str) -> int:
+    """Delete every object whose key starts with prefix. Returns how many were deleted (0 when storage is off)."""
+    if not enabled():
+        return 0
+    deleted = 0
+    try:
+        for page in _s3().get_paginator("list_objects_v2").paginate(Bucket=_bucket(), Prefix=prefix):
+            keys = [{"Key": o["Key"]} for o in page.get("Contents", [])]
+            if keys:
+                _s3().delete_objects(Bucket=_bucket(), Delete={"Objects": keys})
+                deleted += len(keys)
+    except Exception as exc:
+        log.warning("S3 delete of %s failed: %r", prefix, exc)
+    return deleted
+
+
 def download_url(value: str, filename: str, seconds: int = 300) -> str:
     """A short-lived link the browser can use to download an s3:// object."""
     bucket, key = _split(value)
