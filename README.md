@@ -95,7 +95,8 @@ python -m uvicorn server:app --port 8000        # http://127.0.0.1:8000
 
 `.env` keys: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GITHUB_TOKEN`, `GITHUB_REPO` (owner/name of the repo whose Actions
 build the plugin), `POSTGRES_PASSWORD`, `DATABASE_URL` (`postgresql://vst:<password>@127.0.0.1:5432/vst`).
-Optional: `OPENAI_MODEL`, `ANTHROPIC_MODEL`, `GUARD_BLOCK_CONFIDENCE`, `MAX_BUILD_ATTEMPTS`, `LANGSMITH_*`.
+`ADMIN_USERNAME` and `ADMIN_PASSWORD` open the knowledge page (see below).
+Optional: `OPENAI_MODEL`, `ANTHROPIC_MODEL`, `GUARD_BLOCK_CONFIDENCE`, `MAX_BUILD_ATTEMPTS`, `KNOWLEDGE_MODEL`, `LANGSMITH_*`.
 
 The RAG index is committed in `rag_data/index/`. To rebuild it from the JUCE headers in `rag_data/juce_modules/`:
 `python build_rag_index.py` (costs a few cents of embeddings).
@@ -149,6 +150,22 @@ Description:
 {error}"""
 
 
+## Knowledge base
+
+Documents the code writer can use, added by the admin on the `/knowledge` page (http://localhost/knowledge when running with Docker).
+
+- **Who:** only the account named `ADMIN_USERNAME`, signed in with `ADMIN_PASSWORD`. The account is created from those two settings the first time it signs in. Every other account gets a 404 for the page and its API.
+- **What:** PDF and DOCX files, up to 20 MB, dropped onto the page or chosen with the picker. Several can be sent at once.
+- **Processing:** each file goes through `queued → extracting → labeling → embedding → indexed`, or `failed` with the reason. The page refreshes the status while a file is still processing.
+  - *Extraction:* PDF text with `pypdf`; DOCX with `python-docx`, keeping headings and tables. A scanned PDF with no text is rejected, because there is no OCR.
+  - *Relevance:* the model rejects anything that is not about audio plugins, JUCE, DSP, UI design, or music or audio theory (for example, tickets or invoices).
+  - *Labels:* a category (JUCE API, DSP theory, UI design, music theory, audio engineering theory) and up to 8 tags, suggested by `KNOWLEDGE_MODEL` (default `gpt-4.1-mini`). The admin can correct them on the page; a correction changes only the labels, not the embeddings.
+  - *JUCE rule:* a JUCE API document must state JUCE 8.0.8. A different version, or no stated version, is rejected.
+  - *Chunks and index:* split at headings, then by size with overlap, and embedded with `text-embedding-3-small` (512 dimensions). The chunks go into the same index as the JUCE headers, written atomically.
+- **Versions:** uploading a file with the same name replaces that document as the next version. Uploading identical content again does nothing.
+- **Retrieval:** the code writer searches JUCE API, DSP theory and UI design only. `rag.search` also takes a tags filter (a chunk matches if it has any of the tags). The admin can call `GET /api/knowledge/search` with `q`, `categories` and `tags` to try the filters.
+- **Not yet:** deleting a document, retrying a failed one (upload it again), OCR, and a search box on the page.
+
 ## What is stored where
 
 | Data | Where | Notes |
@@ -156,7 +173,7 @@ Description:
 | Accounts (scrypt-hashed passwords), conversations, messages, the "Sources and notes" report | PostgreSQL (Docker volume on the encrypted instance disk) | |
 | Built plugins (zip with VST3 and Standalone) | S3: `plugins/<conversation id>/vst3.zip` | The database keeps the S3 address; the download button redirects to a 5-minute link, issued only to the conversation's owner |
 | Uploaded UI pictures | S3: `uploads/<conversation id>/<random>.<ext>` | Saved after the input checks and guardrails pass; the message row records the location |
-| Knowledge data (RAG index of the JUCE docs) | In the Docker image, with a copy in S3: `knowledge/index/` | The app downloads the copy if the index is missing from the container |
+| Knowledge data (RAG index of the JUCE docs and uploaded documents) | Writable copy in the container at `/data/output/index`; S3: `knowledge/index/` | The image's JUCE index is copied to the writable folder on first start. Uploaded originals, `document.md` and `metadata.json` go to `knowledge/docs/<id>/` on S3 and to `/data/output/knowledge/<id>/` locally |
 | API keys and tokens | AWS Secrets Manager (`vst-creator/app`) | Read at boot with the instance's IAM role, written to a `chmod 600` `.env` for Docker; never in git |
 | Container logs (app and database) | CloudWatch Logs: log group `/vst-creator/app` (the stack uses `/vst-creator/<stack name>`), streams `app` and `db`, kept 30 days | Set by `LOG_GROUP` in the secret and `docker-compose.aws.yml`. Docker's own `docker logs` no longer shows them: read them in CloudWatch |
 
@@ -238,7 +255,9 @@ total; see the AWS pricing pages for your region). Deleting the stack stops all 
 |---|---|
 | `main.py` | The LangGraph graph, prompts and nodes |
 | `agent.py` | The code-writing agent and its tools |
-| `rag.py`, `build_rag_index.py` | JUCE documentation index and search |
+| `rag.py`, `build_rag_index.py` | JUCE documentation index and search (with category and tag filters) |
+| `knowledge.py` | Document upload, extraction, relevance and labels, chunking, index updates, admin access |
+| `static/knowledge.html` | The admin page: upload, status, label corrections |
 | `spec.py` | The structured plugin spec: validation and display |
 | `guardrails.py`, `resilience.py` | Input guardrails and validation; retries and friendly errors |
 | `github_build.py`, `.github/workflows/build-vst.yml` | Pushes the project to GitHub and builds it |
