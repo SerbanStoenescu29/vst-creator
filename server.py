@@ -1,5 +1,6 @@
 """Web server for the VST3 chat: FastAPI + a static ChatGPT-style page."""
 
+import hmac
 import json
 import logging
 import os
@@ -9,7 +10,7 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.memory import InMemorySaver
@@ -19,7 +20,9 @@ from pydantic import BaseModel, Field
 import auth
 import chats
 import guardrails
+import knowledge
 import main
+import rag
 import resilience
 import storage
 
@@ -45,6 +48,7 @@ COOKIE_SECURE = os.getenv("COOKIE_SECURE") == "1"  # set when served over HTTPS
 async def lifespan(_app):
     auth.init_db()
     chats.init_schema()
+    knowledge.init_schema()
     yield
 
 
@@ -98,6 +102,19 @@ def login(body: Credentials, request: Request, response: Response):
     key = (request.client.host if request.client else "", body.username.strip().lower())
     if len(_recent_failures(key)) >= FAIL_LIMIT:
         raise HTTPException(429, "Too many failed attempts. Try again later.")
+    if knowledge.enabled() and body.username.strip().lower() == knowledge.ADMIN_USERNAME.lower():
+        # The admin signs in with ADMIN_USERNAME and ADMIN_PASSWORD. The account is created or updated
+        # from those values, and signing in this way also unlocks the knowledge page.
+        if hmac.compare_digest(body.password or "", knowledge.ADMIN_PASSWORD):
+            user = auth.ensure_account(knowledge.ADMIN_USERNAME, knowledge.ADMIN_PASSWORD)
+            _failures.pop(key, None)
+            info = _start_session(response, user)
+            token = knowledge.unlock_for(user["id"])
+            response.set_cookie(
+                knowledge.UNLOCK_COOKIE, token, max_age=knowledge.UNLOCK_HOURS * 3600,
+                httponly=True, samesite="strict", secure=COOKIE_SECURE,
+            )
+            return info
     try:
         user = auth.check_login(body.username, body.password)
     except auth.AuthError as e:
@@ -116,7 +133,7 @@ def logout(request: Request, response: Response):
 
 @app.get("/api/me")
 def me(user: dict = Depends(current_user)):
-    return {"username": user["username"]}
+    return {"username": user["username"], "is_admin": knowledge.is_admin(user)}
 
 
 log = logging.getLogger("vst")
@@ -267,6 +284,97 @@ def conversation(thread_id: str, user: dict = Depends(current_user)):
     conv["active"] = bool(waiting)
     conv["node"] = waiting[0] if waiting else "END"
     return conv
+
+
+# ---- knowledge base (admin only: the admin account plus the admin password) ----
+
+def knowledge_admin(request: Request, user: dict = Depends(current_user)) -> dict:
+    if not knowledge.is_admin(user):
+        raise HTTPException(404, "Not found")  # do not reveal that the page exists
+    if not knowledge.is_unlocked(request.cookies.get(knowledge.UNLOCK_COOKIE), user["id"]):
+        raise HTTPException(403, "Enter the admin password first")
+    return user
+
+
+class Unlock(BaseModel):
+    password: str = Field(max_length=256)
+
+
+class Labels(BaseModel):
+    category: str
+    tags: list[str] = Field(default_factory=list, max_length=8)
+
+
+@app.post("/api/knowledge/unlock")
+def knowledge_unlock(body: Unlock, response: Response, user: dict = Depends(current_user)):
+    if not knowledge.is_admin(user):
+        raise HTTPException(404, "Not found")
+    if not knowledge.enabled():
+        raise HTTPException(503, "The knowledge base is not configured (ADMIN_USERNAME and ADMIN_PASSWORD).")
+    try:
+        token = knowledge.unlock(user["id"], body.password)
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+    response.set_cookie(
+        knowledge.UNLOCK_COOKIE, token, max_age=knowledge.UNLOCK_HOURS * 3600,
+        httponly=True, samesite="strict", secure=COOKIE_SECURE,
+    )
+    return {"ok": True}
+
+
+@app.get("/api/knowledge/documents")
+def knowledge_list(user: dict = Depends(knowledge_admin)):
+    return {"documents": knowledge.list_documents(), "categories": list(knowledge.CATEGORIES)}
+
+
+@app.post("/api/knowledge/documents")
+async def knowledge_upload(file: UploadFile = File(...), user: dict = Depends(knowledge_admin)):
+    data = await file.read(knowledge.MAX_UPLOAD_BYTES + 1)
+    try:
+        doc = knowledge.start_upload(data, file.filename or "", user["id"])
+    except knowledge.ProcessingError as e:
+        raise HTTPException(400, str(e))
+    return doc
+
+
+@app.get("/api/knowledge/documents/{doc_id}")
+def knowledge_get(doc_id: str, user: dict = Depends(knowledge_admin)):
+    doc = knowledge.get_document(doc_id)
+    if not doc:
+        raise HTTPException(404, "Document not found")
+    return doc
+
+
+@app.patch("/api/knowledge/documents/{doc_id}/labels")
+def knowledge_labels(doc_id: str, body: Labels, user: dict = Depends(knowledge_admin)):
+    if body.category not in knowledge.CATEGORIES:
+        raise HTTPException(400, "Unknown category.")
+    try:
+        return knowledge.correct_labels(doc_id, body.category, body.tags)
+    except KeyError:
+        raise HTTPException(404, "Document not found")
+    except knowledge.ProcessingError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/knowledge/search")
+def knowledge_search(q: str = "", categories: str = "", tags: str = "",
+                     user: dict = Depends(knowledge_admin)):
+    """Search the index with the same label filters the code writer uses. Empty filters mean no filter."""
+    query = q.strip()
+    if not query or len(query) > 500:
+        raise HTTPException(400, "Enter a search text.")
+    cats = {c.strip() for c in categories.split(",") if c.strip()} or None
+    if cats and not cats <= set(knowledge.CATEGORIES):
+        raise HTTPException(400, "Unknown category.")
+    wanted = [t.strip() for t in tags.split(",") if t.strip()] or None
+    text, sources = rag.search([query], per_query=6, max_chars=6000, categories=cats, tags=wanted)
+    return {"text": text, "sources": sources}
+
+
+@app.get("/knowledge")
+def knowledge_page():
+    return FileResponse(STATIC / "knowledge.html")
 
 
 @app.get("/healthz")

@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Knowledge base</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #111418; color: #e8eaed; }
+  header { padding: 14px 24px; border-bottom: 1px solid #2a2f36; display: flex; justify-content: space-between; align-items: center; }
+  header a { color: #8ab4f8; text-decoration: none; }
+  main { max-width: 1100px; margin: 0 auto; padding: 24px; }
+  h1 { font-size: 20px; margin: 0 0 16px; }
+  .card { background: #1a1e24; border: 1px solid #2a2f36; border-radius: 10px; padding: 16px; margin-bottom: 20px; }
+  input, select, button { font: inherit; border-radius: 6px; border: 1px solid #3a4048; background: #0f1216; color: #e8eaed; padding: 7px 10px; }
+  button { background: #2b5fd9; border-color: #2b5fd9; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid #2a2f36; vertical-align: top; }
+  .status { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 12px; background: #2a2f36; }
+  .status.indexed { background: #1e4d2b; }
+  .status.failed { background: #5a2121; }
+  .error { color: #ff9d9d; font-size: 13px; margin-top: 4px; }
+  .muted { color: #9aa0a6; font-size: 13px; }
+  .msg { margin-top: 10px; font-size: 14px; }
+  .msg.bad { color: #ff9d9d; }
+  .drop { border: 2px dashed #3a4048; border-radius: 10px; padding: 28px; text-align: center; cursor: pointer; transition: all .15s; }
+  .drop.over { border-color: #8ab4f8; background: #1d2633; }
+  .drop.busy { opacity: .6; pointer-events: none; }
+</style>
+</head>
+<body>
+<header>
+  <strong>Knowledge base</strong>
+  <a href="/">Back to the chat</a>
+</header>
+<main>
+  <div id="gate" class="card" hidden>
+    <h1>Admin password</h1>
+    <p class="muted">This page is for the admin account only.</p>
+    <form id="unlock-form">
+      <input type="password" id="admin-password" autocomplete="current-password" required>
+      <button type="submit">Unlock</button>
+    </form>
+    <div id="gate-msg" class="msg bad"></div>
+  </div>
+
+  <div id="panel" hidden>
+    <div class="card">
+      <h1>Add a document</h1>
+      <p class="muted">PDF or DOCX, up to 20 MB. Processing runs in the background; the table below shows the status.
+        JUCE API documents must be for JUCE 8.0.8.</p>
+      <div id="drop" class="drop" tabindex="0">
+        <strong>Drop PDF or DOCX files here</strong>
+        <div class="muted">or click to choose files</div>
+        <input type="file" id="file" accept=".pdf,.docx" multiple hidden>
+      </div>
+      <div id="upload-msg" class="msg"></div>
+    </div>
+
+    <div class="card">
+      <h1>Documents</h1>
+      <table>
+        <thead>
+          <tr><th>Document</th><th>Status</th><th>Labels</th><th>Details</th></tr>
+        </thead>
+        <tbody id="rows"><tr><td colspan="4" class="muted">Loading...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let categories = [];
+let timer = null;
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+async function api(path, options = {}) {
+  const res = await fetch(path, { credentials: "same-origin", ...options });
+  let body = {};
+  try { body = await res.json(); } catch (_) {}
+  if (!res.ok) throw Object.assign(new Error(body.detail || res.statusText), { status: res.status });
+  return body;
+}
+
+function statusLabel(doc) {
+  return doc.status === "indexed" ? `indexed (v${doc.version})` : doc.status;
+}
+
+function render(docs) {
+  if (!docs.length) {
+    $("rows").innerHTML = '<tr><td colspan="4" class="muted">No documents yet.</td></tr>';
+    return;
+  }
+  $("rows").innerHTML = docs.map((d) => {
+    const options = categories.map((c) =>
+      `<option value="${esc(c)}" ${c === d.category ? "selected" : ""}>${esc(c)}</option>`).join("");
+    const editable = d.status === "indexed";
+    const labels = editable
+      ? `<select data-id="${esc(d.id)}" class="cat">${options}</select>
+         <input data-id="${esc(d.id)}" class="tags" value="${esc((d.tags || []).join(", "))}" placeholder="tags, comma separated">
+         <button data-id="${esc(d.id)}" class="save">Save</button>`
+      : `<span class="muted">${esc(d.category || "not labeled yet")}</span>`;
+    const juce = d.juce_version ? ` · JUCE ${esc(d.juce_version)}` : "";
+    return `<tr>
+      <td><strong>${esc(d.title || d.source)}</strong><div class="muted">${esc(d.source)} · ${d.chunk_count} chunks${juce}</div></td>
+      <td><span class="status ${esc(d.status)}">${esc(statusLabel(d))}</span>
+          ${d.error ? `<div class="error">${esc(d.error)}</div>` : ""}</td>
+      <td>${labels}</td>
+      <td class="muted">${d.labels_corrected ? "labels corrected by admin" : ""}<br>${esc(d.updated_at.slice(0, 16).replace("T", " "))}</td>
+    </tr>`;
+  }).join("");
+}
+
+async function refresh() {
+  try {
+    const data = await api("/api/knowledge/documents");
+    categories = data.categories;
+    $("gate").hidden = true;
+    $("panel").hidden = false;
+    render(data.documents);
+    const busy = data.documents.some((d) => !["indexed", "failed"].includes(d.status));
+    clearTimeout(timer);
+    if (busy) timer = setTimeout(refresh, 3000);  // poll while anything is still processing
+  } catch (e) {
+    if (e.status === 403) showGate();
+    else if (e.status === 401) $("gate-msg").textContent = "Sign in on the chat page first.";
+    else $("rows").innerHTML = `<tr><td colspan="4" class="error">${esc(e.message)}</td></tr>`;
+  }
+}
+
+function showGate() {
+  $("panel").hidden = true;
+  $("gate").hidden = false;
+  $("admin-password").focus();
+}
+
+$("unlock-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("gate-msg").textContent = "";
+  try {
+    await api("/api/knowledge/unlock", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: $("admin-password").value }),
+    });
+    $("admin-password").value = "";
+    $("gate").hidden = true;
+    $("panel").hidden = false;
+    refresh();
+  } catch (e) {
+    $("gate-msg").textContent = e.message;
+  }
+});
+
+const drop = $("drop");
+const picker = $("file");
+drop.addEventListener("click", () => picker.click());
+drop.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") picker.click(); });
+picker.addEventListener("change", () => uploadFiles(picker.files));
+["dragenter", "dragover"].forEach((name) => drop.addEventListener(name, (ev) => {
+  ev.preventDefault();
+  drop.classList.add("over");
+}));
+["dragleave", "drop"].forEach((name) => drop.addEventListener(name, (ev) => {
+  ev.preventDefault();
+  drop.classList.remove("over");
+}));
+drop.addEventListener("drop", (ev) => uploadFiles(ev.dataTransfer.files));
+
+async function uploadFiles(files) {
+  const list = [...files].filter((f) => /\.(pdf|docx)$/i.test(f.name));
+  const skipped = files.length - list.length;
+  if (!list.length) {
+    $("upload-msg").textContent = "Only PDF and DOCX files can be uploaded.";
+    $("upload-msg").className = "msg bad";
+    return;
+  }
+  drop.classList.add("busy");
+  const messages = [];
+  let failed = false;
+  for (const file of list) {  // one at a time, so the server is not flooded
+    $("upload-msg").className = "msg";
+    $("upload-msg").textContent = `Uploading ${file.name}...`;
+    const form = new FormData();
+    form.append("file", file);
+    try {
+      const doc = await api("/api/knowledge/documents", { method: "POST", body: form });
+      messages.push(`Queued: ${doc.source}`);
+    } catch (e) {
+      failed = true;
+      messages.push(`${file.name}: ${e.message}`);
+    }
+  }
+  if (skipped) messages.push(`${skipped} file(s) skipped (not PDF or DOCX).`);
+  $("upload-msg").textContent = messages.join(" | ");
+  $("upload-msg").className = failed ? "msg bad" : "msg";
+  picker.value = "";
+  drop.classList.remove("busy");
+  refresh();
+}
+
+$("rows").addEventListener("click", async (ev) => {
+  const btn = ev.target.closest("button.save");
+  if (!btn) return;
+  const id = btn.dataset.id;
+  const row = btn.closest("tr");
+  try {
+    await api(`/api/knowledge/documents/${encodeURIComponent(id)}/labels`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        category: row.querySelector("select.cat").value,
+        tags: row.querySelector("input.tags").value.split(",").map((t) => t.trim()).filter(Boolean),
+      }),
+    });
+    refresh();
+  } catch (e) {
+    alert(e.message);
+  }
+});
+
+// Start: the page works only for the admin account, so probe /api/me first.
+api("/api/me").then((me) => {
+  if (!me.is_admin) {
+    $("gate-msg").textContent = "This page is not available for your account.";
+    $("gate").hidden = false;
+    $("gate").querySelector("form").hidden = true;
+    return;
+  }
+  refresh();  // shows the password prompt if the page is not unlocked yet
+}).catch(() => {
+  $("gate-msg").textContent = "Sign in on the chat page first.";
+  $("gate").hidden = false;
+  $("gate").querySelector("form").hidden = true;
+});
+</script>
+</body>
+</html>

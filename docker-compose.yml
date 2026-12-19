@@ -9,6 +9,7 @@ services:
     environment:
       # Overrides any DATABASE_URL in .env (that one is for running the app outside Docker).
       DATABASE_URL: postgresql://vst:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/vst
+      RAG_INDEX_DIR: /data/output/index   # the knowledge base's index is updated here (the image's copy is read-only)
     depends_on:
       db:
         condition: service_healthy

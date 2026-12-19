@@ -125,6 +125,19 @@ def check_login(username: str, password: str) -> dict:
     return {"id": row[0], "username": row[1]}
 
 
+def ensure_account(username: str, password: str) -> dict:
+    """Create the account if needed, or set its password, so that it matches the given one (used for the admin)."""
+    username, password = _clean(username, password)
+    with _connect() as conn:
+        row = conn.execute(
+            "INSERT INTO users (username, password_hash) VALUES (%s, %s) "
+            "ON CONFLICT (lower(username)) DO UPDATE SET password_hash = EXCLUDED.password_hash "
+            "RETURNING id, username",
+            (username, hash_password(password)),
+        ).fetchone()
+    return {"id": row[0], "username": row[1]}
+
+
 # ---- sessions (only a hash of the token is stored) ----
 
 def _token_hash(token: str) -> str:

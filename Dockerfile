@@ -6,12 +6,12 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY main.py server.py auth.py chats.py sample_code.py github_build.py rag.py agent.py spec.py guardrails.py resilience.py storage.py ./
+COPY main.py server.py auth.py chats.py sample_code.py github_build.py rag.py agent.py spec.py guardrails.py resilience.py storage.py knowledge.py ./
 COPY rag_data/index ./rag_data/index
 COPY static ./static
 
 RUN useradd -m app && mkdir -p /data/output && chown app /data/output
-ENV OUTPUT_DIR=/data/output
+ENV OUTPUT_DIR=/data/output RAG_INDEX_DIR=/data/output/index
 USER app
 
 EXPOSE 8000

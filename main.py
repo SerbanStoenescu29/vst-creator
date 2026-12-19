@@ -296,6 +296,10 @@ def rerank_docs(description: str, queries: list[str], snippets: list[str]) -> li
     return [int(i) for i in json.JSONDecoder().raw_decode(text[text.index("["):])[0]]
 
 
+# Knowledge categories the code writer may use. Music theory is for the plugin design, not the code.
+CODING_CATEGORIES = {"JUCE API", "DSP theory", "UI design"}
+
+
 def retrieve_docs(state: VSTInfo) -> dict:
     """Look up the JUCE documentation relevant to the plugin (and to the last build error) for write_code."""
     get_stream_writer()({"status": "Searching the JUCE docs"})
@@ -312,7 +316,11 @@ def retrieve_docs(state: VSTInfo) -> dict:
         queries = []
     queries = queries or [state["description"][:1000]]
     try:
-        context, sources = rag.search(queries, rerank=lambda q, snips: rerank_docs(state["description"], q, snips))
+        context, sources = rag.search(
+            queries,
+            rerank=lambda q, snips: rerank_docs(state["description"], q, snips),
+            categories=CODING_CATEGORIES,
+        )
     except Exception:  # missing index or embedding failure: write the code without the docs
         context, sources = "", []
     if context:
