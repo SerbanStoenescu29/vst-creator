@@ -14,6 +14,7 @@ import resilience
 from langsmith import traceable
 
 import rag
+import usage
 
 MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5-5")
 MAX_STEPS = int(os.getenv("AGENT_MAX_STEPS", "12"))
@@ -127,8 +128,9 @@ def run(system: str, sample_code: dict, on_status=lambda text: None) -> tuple[di
     """
     messages = [{"role": "user", "content": "Write the plugin now. Use the tools, then call submit_plugin."}]
     trace = []
-    for _ in range(MAX_STEPS):
+    for step in range(MAX_STEPS):
         reply = _call(system, messages)
+        usage.record(f"Code agent, step {step + 1}", MODEL, reply["usage_metadata"])
         blocks = reply["content"]
         messages.append({"role": "assistant", "content": blocks})
         calls = [b for b in blocks if b.get("type") == "tool_use"]

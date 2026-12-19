@@ -130,6 +130,10 @@
   .error { min-height: 20px; margin-top: 12px; color: #ff7a9c; font-size: 14px; }
   @media (max-height: 640px) { .stage { height: 150px; } .robot { transform-origin: bottom; scale: .65; } .eq { height: 80px; } }
   @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; } }
+  .usage { margin-top: 8px; font-size: 12px; color: #9aa0a6; }
+  .usage summary { cursor: pointer; }
+  .usage table { border-collapse: collapse; margin-top: 6px; }
+  .usage td { padding: 2px 10px 2px 0; }
 </style>
 </head>
 <body>
@@ -252,6 +256,7 @@ const log = document.getElementById("log"), input = document.getElementById("inp
 const attach = document.getElementById("attach"), fileEl = document.getElementById("file"),
       preview = document.getElementById("preview"), previewImg = document.getElementById("previewImg");
 let threadId = null, busy = false, done = false, attached = null;
+const fmt = (n) => n.toLocaleString("en-US");
 
 function add(role, text) {
   const row = document.createElement("div");
@@ -270,6 +275,22 @@ function setNode(name) {
   // The paperclip only appears while the graph is waiting for the UI picture.
   const wanted = name === "ask_image";
   if (attach.hidden === wanted) { attach.hidden = !wanted; if (!wanted) clearAttachment(); }
+}
+
+// Token usage under a reply: this prompt's total and each model call.
+function addUsage(m, calls) {
+  if (!calls.length) return;
+  const input = calls.reduce((a, c) => a + c.input, 0), output = calls.reduce((a, c) => a + c.output, 0);
+  const box = document.createElement("details");
+  box.className = "usage";
+  const sum = document.createElement("summary");
+  sum.textContent = `Tokens for this prompt: ${fmt(input + output)} (${fmt(input)} in, ${fmt(output)} out, ${calls.length} calls)`;
+  box.appendChild(sum);
+  const table = document.createElement("table");
+  table.innerHTML = calls.map((c) =>
+    `<tr><td>${c.label}</td><td>${c.model}</td><td>${fmt(c.input)} in</td><td>${fmt(c.output)} out</td></tr>`).join("");
+  box.appendChild(table);
+  m.appendChild(box);
 }
 
 function addReport(m, report) {
@@ -334,12 +355,16 @@ async function call(message, image, retry) {
     if (!r.ok) throw new Error((await r.json()).detail || r.statusText);
     const reader = r.body.getReader(), dec = new TextDecoder();
     let buf = "", final = null;
+    const calls = [];
     const handle = line => {
       if (!line.trim()) return;
       const ev = JSON.parse(line);
       if (ev.node) setNode(ev.node);
       else if (ev.status) { t.textContent = ev.status + "…"; log.scrollTop = log.scrollHeight; }
       else if (ev.error) { const err = new Error(ev.error); err.retryable = !!ev.retryable; throw err; }
+      else if (ev.usage) {
+        calls.push(ev.usage);
+      }
       else if (ev.final) final = ev.final;
     };
     for (;;) {
@@ -356,6 +381,7 @@ async function call(message, image, retry) {
     setNode(final.node);
     t.classList.remove("typing");
     t.textContent = final.reply;
+    addUsage(t, calls);
     if (final.download_url) addDownload(t, final.thread_id);
     if (final.done) addReport(t, final.report);
   } catch (e) {

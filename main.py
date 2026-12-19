@@ -47,6 +47,7 @@ import guardrails
 import resilience
 import spec as spec_mod
 import rag
+import usage
 from sample_code import fetch_sample_code
 
 # Load .env at import time: LangGraph Studio imports this file and never calls main().
@@ -170,13 +171,19 @@ class VSTInfo(TypedDict, total=False):
     name="openai",
     metadata={"ls_provider": "openai", "ls_model_name": OPENAI_MODEL},
 )
-def _openai_llm(messages, temperature):
+def _openai_llm(messages, temperature, json_mode=False):
     url = os.getenv("OPENAI_CHAT_URL", "https://api.openai.com/v1/chat/completions")
     api_key = os.environ["OPENAI_API_KEY"]
     response = resilience.post(
         url,
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        json={"model": OPENAI_MODEL, "messages": messages, "temperature": temperature},
+        json={
+            "model": OPENAI_MODEL,
+            "messages": messages,
+            "temperature": temperature,
+            # JSON mode: the reply is always valid JSON, so the assistant's action is never lost to a syntax slip
+            **({"response_format": {"type": "json_object"}} if json_mode else {}),
+        },
         timeout=180,
     )
     data = response.json()
@@ -191,8 +198,10 @@ def _openai_llm(messages, temperature):
     }
 
 
-def call_openai(messages, temperature=0.3):
-    return _openai_llm(messages, temperature)["messages"][0]["content"]
+def call_openai(messages, temperature=0.3, label="OpenAI call", json_mode=False):
+    result = _openai_llm(messages, temperature, json_mode)
+    usage.record(label, OPENAI_MODEL, result["usage_metadata"])
+    return result["messages"][0]["content"]
 
 
 # ---------------------------------------------------------------------------
@@ -232,7 +241,7 @@ def collect(state: VSTInfo) -> dict:
 def assistant(state: VSTInfo) -> dict:
     """Ask the model; its JSON answer decides what happens next."""
     messages = state["messages"]
-    raw = call_openai([{"role": "system", "content": SYSTEM_PROMPT}, *messages])
+    raw = call_openai([{"role": "system", "content": SYSTEM_PROMPT}, *messages], label="Assistant (spec)", json_mode=True)
     data = parse_reply(raw)
     messages = [*messages, {"role": "assistant", "content": raw.strip()}]
     spec_data = data.get("spec")
@@ -292,7 +301,7 @@ def rerank_docs(description: str, queries: list[str], snippets: list[str]) -> li
     prompt = RERANK_PROMPT.format(
         description=description, queries="\n".join(f"- {q}" for q in queries), snippets=shown
     )
-    text = call_openai([{"role": "user", "content": prompt}], temperature=0)
+    text = call_openai([{"role": "user", "content": prompt}], temperature=0, label="Reranking JUCE docs")
     return [int(i) for i in json.JSONDecoder().raw_decode(text[text.index("["):])[0]]
 
 
@@ -310,7 +319,7 @@ def retrieve_docs(state: VSTInfo) -> dict:
         error=f"\nBuild errors:\n{error[:3000]}" if error else "",
     )
     try:
-        text = call_openai([{"role": "user", "content": prompt}], temperature=0)
+        text = call_openai([{"role": "user", "content": prompt}], temperature=0, label="Docs search queries")
         queries = [str(q) for q in json.JSONDecoder().raw_decode(text[text.index("["):])[0]][:6]
     except Exception:
         queries = []
@@ -503,6 +512,7 @@ def ask_ui(state: VSTInfo) -> dict:
     answer = call_openai(
         [{"role": "system", "content": YES_NO_PROMPT}, {"role": "user", "content": text}],
         temperature=0,
+        label="UI picture question",
     )
     return {"ui_choice": "yes" if answer.strip().lower().startswith("yes") else "no"}
 
@@ -535,6 +545,7 @@ def analyze_ui(state: VSTInfo) -> dict:
             ]},
         ],
         temperature=0.2,
+        label="UI picture analysis",
     ).strip()
     if analysis.upper().startswith("REJECT"):
         rejects = state.get("ui_rejects", 0) + 1

@@ -29,6 +29,8 @@ def post(url: str, **kwargs) -> httpx.Response:
                 pause = 2 * attempt
             time.sleep(pause)
             continue
+        if response.status_code >= 400:  # the body says why (for example which message was rejected); log it
+            log.error("HTTP %s from %s: %s", response.status_code, url, response.text[:800])
         response.raise_for_status()
         return response
     raise RuntimeError("unreachable")
