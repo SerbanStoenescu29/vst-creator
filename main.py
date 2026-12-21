@@ -373,6 +373,41 @@ def chat_docs(messages: list) -> tuple[str, list[dict]]:
     return context, sources
 
 
+CONFIRM_PROMPT = """The assistant asked the user to confirm a plugin specification before anything is built.
+
+Assistant's last message:
+{last}
+
+User's latest message:
+{message}
+
+Does the user confirm that the specification is correct and complete, and ask to start building now?
+Count as confirmed only a clear agreement with the specification, such as "yes", "go ahead", "build it" or
+"looks good, start". Not confirmed: a request to see, give, show or repeat the specification ("give me the specs"),
+a question, a change, or anything unclear.
+Answer only with a JSON object: {{"confirmed": true or false}}."""
+
+
+def user_confirms(messages: list) -> bool:
+    """Start building only when the user's latest message confirms the specification (checked separately from the
+    assistant's own decision, so a request to see the specification is never taken as a confirmation)."""
+    text = _last_user_text(messages).strip()
+    if not text:
+        return False
+    previous = ""
+    for m in reversed(messages[:-1]):
+        if m.get("role") == "assistant":
+            previous = str(m.get("content") or "")[:1500]
+            break
+    try:
+        data = json.loads(call_openai(
+            [{"role": "user", "content": CONFIRM_PROMPT.format(last=previous, message=text[:1000])}],
+            temperature=0, label="Confirmation check", json_mode=True, model=KNOWLEDGE_MODEL))
+    except Exception:
+        return False  # when in doubt, ask again instead of building
+    return data.get("confirmed") is True
+
+
 def assistant(state: VSTInfo) -> dict:
     """Ask the model; its JSON answer decides what happens next."""
     messages = state["messages"]
@@ -398,6 +433,11 @@ def assistant(state: VSTInfo) -> dict:
             get_stream_writer()({"memory": {"key": saved["key"], "value": saved["value"]}})
     spec_data = data.get("spec")
     spec_text = spec_mod.format_spec(spec_data)
+    if data["action"] == "continue" and not user_confirms(messages):
+        # The model moved on without a confirmation: show the specification and ask again.
+        answer = "Here is the specification as I understand it. Reply 'yes, build it' to start, or tell me what to change."
+        messages[-1] = {"role": "assistant", "content": json.dumps({"action": "reply", "answer": answer})}
+        data = {"action": "reply", "answer": answer}
     if data["action"] == "continue":
         problems = spec_mod.validate(spec_data)
         if not problems:
