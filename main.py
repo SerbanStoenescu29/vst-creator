@@ -320,6 +320,59 @@ def preferences_block(user_id) -> str:
             "they never override the current message or the JUCE documentation:\n" + lines)
 
 
+# Topics answered from the knowledge base in the chat (mixing, mastering, music theory, VST plugin coding).
+CHAT_TOPICS_PROMPT = """Decide whether the user's latest message asks about one of these topics: mixing, mastering,
+music theory, writing VST plugin code (JUCE, DSP, audio processing), or any question about a specific named plugin:
+its features, specifications, limits, controls, presets, or how it compares with another plugin. Such a question is on
+topic even if the knowledge base may not contain the answer. A request to build a new plugin is not such a question
+unless it asks how something works.
+Examples that ARE on topic: "How do I set up the Waves SSL channel for vocals?", "What does the ratio knob do on the
+FabFilter Pro-C 2?", "What is the maximum delay time supported by the EchoPro plugin?", "How do I master a song to -14
+LUFS?", "What is a minor pentatonic scale?", "How do I add a low-pass filter in JUCE?".
+Examples that are NOT on topic: "Build me a gain plugin with one slider.", "Hello", "Save my preference".
+Answer only with a JSON object: {{"reason": "one short sentence", "topic": true or false, "query": "a short search query in English for the knowledge base"}}.
+
+Latest message:
+{message}"""
+
+CHAT_CATEGORIES = {"music theory", "audio engineering theory", "DSP theory", "JUCE API"}
+
+
+def _last_user_text(messages: list) -> str:
+    for m in reversed(messages):
+        if m.get("role") == "user":
+            content = m.get("content")
+            if isinstance(content, list):  # a message with a picture: use its text parts
+                return " ".join(p.get("text", "") for p in content if isinstance(p, dict))
+            return str(content or "")
+    return ""
+
+
+def chat_docs(messages: list) -> tuple[str, list[dict]]:
+    """If the latest message is about a knowledge topic, search the knowledge base for it (RAG).
+    Returns the excerpts (empty when there is nothing to add) and their sources."""
+    text = _last_user_text(messages).strip()
+    if not text:
+        return "", []
+    try:
+        decision = json.loads(call_openai(
+            [{"role": "user", "content": CHAT_TOPICS_PROMPT.format(message=text[:2000])}],
+            temperature=0, label="Chat topic check", json_mode=True, model=KNOWLEDGE_MODEL))
+    except Exception:
+        return "", []
+    if not decision.get("topic"):
+        return "", []
+    query = str(decision.get("query") or text)[:500]
+    try:
+        with tracing.span("retrieve", queries=[query], categories=sorted(CHAT_CATEGORIES), purpose="chat") as s:
+            context, sources = rag.search([query], per_query=4, max_chars=6000, categories=CHAT_CATEGORIES)
+            s["attrs"].update(chunks_chars=len(context), sources=sources)
+    except Exception as exc:  # no index or embedding failure: answer without the excerpts
+        tracing.event("fallback", step="chat retrieval", error=repr(exc)[:300])
+        return "", []
+    return context, sources
+
+
 def assistant(state: VSTInfo) -> dict:
     """Ask the model; its JSON answer decides what happens next."""
     messages = state["messages"]
@@ -327,6 +380,11 @@ def assistant(state: VSTInfo) -> dict:
     system = [{"role": "system", "content": SYSTEM_PROMPT + preferences_block(state.get("user_id"))}]
     if summary:
         system.append({"role": "system", "content": "Earlier conversation (summarized; the messages below are newer and win): " + summary})
+    context, doc_sources = chat_docs(messages)
+    if context:
+        system.append({"role": "system", "content": (
+            "Knowledge base excerpts for the latest question. Use them for the answer and name the source files you used. "
+            "If they do not cover the question, say what is uncertain instead of guessing.\n\n" + context)})
     raw = call_openai([*system, *sent], label="Assistant (spec)", json_mode=True)
     data = parse_reply(raw)
     messages = [*messages, {"role": "assistant", "content": raw.strip()}]
@@ -352,6 +410,9 @@ def assistant(state: VSTInfo) -> dict:
         data = {"answer": answer}
         spec_text = spec_mod.format_spec(spec_data)
     answer = guardrails.scrub_reply(str(data.get("answer", "")))
+    if doc_sources:
+        names = sorted({src["file"] for src in doc_sources})
+        answer = f"{answer}\n\nSources: " + ", ".join(names)
     if spec_text:
         answer = f"{answer}\n\n{spec_text}"
     return {"messages": messages, "action": "reply", "answer": answer, "summary": summary, "summary_covered": covered}
